@@ -1,0 +1,1005 @@
+'use strict';
+
+const express = require('express');
+const multer = require('multer');
+const path = require('node:path');
+const fs = require('node:fs');
+const crypto = require('node:crypto');
+
+const {
+  db, TEACHER_INVITE_CODE, hashPassword, verifyPassword,
+  localDateISO, localDateTime, addDays, randomCode,
+} = require('./db');
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const UPLOAD_DIR = path.join(__dirname, 'uploads');
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+app.disable('x-powered-by');
+app.use(express.json({ limit: '1mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+// ---------------------------------------------------------------------------
+// Вспомогательные функции
+// ---------------------------------------------------------------------------
+
+function parseCookies(req) {
+  const header = req.headers.cookie || '';
+  const out = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > -1) out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return out;
+}
+
+function setSessionCookie(res, token) {
+  res.setHeader('Set-Cookie',
+    `dzido_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`);
+}
+
+function clearSessionCookie(res) {
+  res.setHeader('Set-Cookie', 'dzido_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0');
+}
+
+function currentUser(req) {
+  const token = parseCookies(req).dzido_session;
+  if (!token) return null;
+  return db.prepare(`
+    SELECT u.id, u.role, u.name, u.email, u.team_name, u.team_code, u.teacher_id, u.team_id
+    FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.token = ?
+  `).get(token) || null;
+}
+
+function requireAuth(req, res, next) {
+  const user = currentUser(req);
+  if (!user) return res.status(401).json({ error: 'Нужно войти в аккаунт' });
+  req.user = user;
+  return next();
+}
+
+function requireTeacher(req, res, next) {
+  if (req.user.role !== 'teacher') return res.status(403).json({ error: 'Доступно только учителю' });
+  return next();
+}
+
+function requireStudent(req, res, next) {
+  if (req.user.role !== 'student') return res.status(403).json({ error: 'Доступно только ученику' });
+  if (!req.user.teacher_id || !req.user.team_id) return res.status(409).json({ error: 'Вы не в команде. Вступите по коду команды.' });
+  return next();
+}
+
+function createSession(userId, res) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.prepare('INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)')
+    .run(token, userId, localDateTime());
+  setSessionCookie(res, token);
+}
+
+function publicUser(user) {
+  const out = {
+    id: user.id,
+    role: user.role,
+    name: user.name,
+    email: user.email,
+    teacherId: user.teacher_id,
+  };
+  if (user.role === 'teacher') {
+    const teams = getTeams(user.id);
+    out.teams = teams.map(({ id, name, code, studentCount }) => ({ id, name, code, studentCount }));
+    out.teamName = teams[0] ? teams[0].name : null;
+    out.teamCode = teams[0] ? teams[0].code : null;
+  } else {
+    out.teamId = user.team_id || null;
+    const info = user.team_id
+      ? db.prepare(`
+          SELECT t.name AS team_name, u.name AS teacher_name
+          FROM teams t JOIN users u ON u.id = t.teacher_id
+          WHERE t.id = ?
+        `).get(user.team_id)
+      : null;
+    out.teacherName = info ? info.teacher_name : null;
+    out.teamName = info ? info.team_name : null;
+  }
+  return out;
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function cleanText(value, max = 500) {
+  return String(value ?? '').trim().slice(0, max);
+}
+
+function toNumber(value, fallback = 0) {
+  const n = Number(String(value ?? '').replace(',', '.'));
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function round1(n) {
+  return Math.round(n * 10) / 10;
+}
+
+function calcStreak(approvedDates) {
+  const today = localDateISO();
+  let cursor = approvedDates.has(today) ? today : addDays(today, -1);
+  let streak = 0;
+  while (approvedDates.has(cursor)) {
+    streak += 1;
+    cursor = addDays(cursor, -1);
+  }
+  return streak;
+}
+
+function getTeams(teacherId) {
+  return db.prepare(`
+    SELECT t.id, t.name, t.code, t.created_at,
+      (SELECT COUNT(*) FROM users u WHERE u.role = 'student' AND u.team_id = t.id) AS student_count
+    FROM teams t WHERE t.teacher_id = ?
+    ORDER BY t.id
+  `).all(teacherId).map((row) => ({
+    id: row.id,
+    name: row.name,
+    code: row.code,
+    createdAt: row.created_at,
+    studentCount: row.student_count,
+  }));
+}
+
+function normalizeTeamCode(value) {
+  return cleanText(value, 20).toUpperCase().replace(/\s+/g, '-');
+}
+
+function teamCodeTaken(code, exceptTeamId = null) {
+  const row = exceptTeamId
+    ? db.prepare('SELECT id FROM teams WHERE UPPER(code) = UPPER(?) AND id != ?').get(code, exceptTeamId)
+    : db.prepare('SELECT id FROM teams WHERE UPPER(code) = UPPER(?)').get(code);
+  return Boolean(row);
+}
+
+function generateTeamCode() {
+  let code;
+  do { code = randomCode(); } while (teamCodeTaken(code));
+  return code;
+}
+
+function getTeamStudents(teacherId, teamId = null) {
+  if (teamId) {
+    return db.prepare(`
+      SELECT id, name, email, created_at, team_id
+      FROM users WHERE role = 'student' AND teacher_id = ? AND team_id = ?
+      ORDER BY name
+    `).all(teacherId, teamId);
+  }
+  return db.prepare(`
+    SELECT id, name, email, created_at, team_id
+    FROM users WHERE role = 'student' AND teacher_id = ?
+    ORDER BY name
+  `).all(teacherId);
+}
+
+function getSpentByStudent(teacherId, teamId = null) {
+  const rows = teamId
+    ? db.prepare(`
+        SELECT p.student_id, p.price
+        FROM purchases p JOIN users u ON u.id = p.student_id
+        WHERE u.teacher_id = ? AND u.team_id = ? AND p.status != 'rejected'
+      `).all(teacherId, teamId)
+    : db.prepare(`
+        SELECT p.student_id, p.price
+        FROM purchases p JOIN users u ON u.id = p.student_id
+        WHERE u.teacher_id = ? AND p.status != 'rejected'
+      `).all(teacherId);
+  const spent = new Map();
+  for (const row of rows) spent.set(row.student_id, (spent.get(row.student_id) || 0) + row.price);
+  return spent;
+}
+
+function getStudentBalance(studentId) {
+  const student = db.prepare("SELECT id, teacher_id, team_id FROM users WHERE id = ? AND role = 'student'").get(studentId);
+  if (!student || !student.teacher_id) return { earned: 0, spent: 0, balance: 0 };
+  const stats = getTeamStats(student.teacher_id, student.team_id).find((s) => s.id === studentId);
+  if (!stats) return { earned: 0, spent: 0, balance: 0 };
+  return { earned: stats.points, spent: stats.spent, balance: stats.balance };
+}
+
+function getTeamStats(teacherId, teamId = null) {
+  const students = getTeamStudents(teacherId, teamId);
+  const subs = teamId
+    ? db.prepare(`
+        SELECT s.student_id, s.status, s.score, s.created_at
+        FROM submissions s JOIN users u ON u.id = s.student_id
+        WHERE u.teacher_id = ? AND u.team_id = ?
+      `).all(teacherId, teamId)
+    : db.prepare(`
+        SELECT s.student_id, s.status, s.score, s.created_at
+        FROM submissions s JOIN users u ON u.id = s.student_id
+        WHERE u.teacher_id = ?
+      `).all(teacherId);
+  const spentByStudent = getSpentByStudent(teacherId, teamId);
+
+  const byStudent = new Map();
+  for (const sub of subs) {
+    if (!byStudent.has(sub.student_id)) byStudent.set(sub.student_id, []);
+    byStudent.get(sub.student_id).push(sub);
+  }
+
+  const cutoff = addDays(localDateISO(), -29);
+
+  return students.map((student) => {
+    const list = byStudent.get(student.id) || [];
+    const approved = list.filter((s) => s.status === 'approved');
+    const approvedDates = new Set(approved.map((s) => s.created_at.slice(0, 10)));
+    const streak = calcStreak(approvedDates);
+    const points = approved.reduce((sum, s) => sum + (s.score || 0), 0) + streak * 10;
+    const recent = list.filter((s) => s.created_at.slice(0, 10) >= cutoff);
+    const activeDates = new Set(recent.map((s) => s.created_at.slice(0, 10)));
+    const avgScore = approved.length
+      ? approved.reduce((sum, s) => sum + (s.score || 0), 0) / approved.length
+      : 0;
+    const lastActivity = list.reduce((max, s) => (s.created_at > max ? s.created_at : max), '');
+    const spent = spentByStudent.get(student.id) || 0;
+
+    return {
+      id: student.id,
+      name: student.name,
+      email: student.email,
+      createdAt: student.created_at,
+      teamId: student.team_id,
+      points,
+      spent,
+      balance: Math.max(0, points - spent),
+      streak,
+      avgScore: round1(avgScore),
+      submissions30: recent.length,
+      activeDays30: activeDates.size,
+      approvedCount: approved.length,
+      pendingCount: list.filter((s) => s.status === 'pending').length,
+      lastActivity: lastActivity || null,
+    };
+  }).sort((a, b) => b.points - a.points || b.avgScore - a.avgScore || a.name.localeCompare(b.name))
+    .map((s, i) => ({ ...s, rank: i + 1 }));
+}
+
+function exerciseNorm(task, exercise) {
+  if (!task) return 0;
+  if (exercise === 'pullups') return task.pullups;
+  if (exercise === 'squats') return task.squats;
+  return task.run_km;
+}
+
+// ---------------------------------------------------------------------------
+// Загрузка видео
+// ---------------------------------------------------------------------------
+
+const ALLOWED_EXT = new Set(['.mp4', '.webm', '.mov', '.m4v', '.avi', '.mkv', '.3gp', '.ogv']);
+
+const storage = multer.diskStorage({
+  destination: UPLOAD_DIR,
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase() || '.mp4';
+    cb(null, `${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`);
+  },
+});
+
+const upload = multer({
+  storage,
+  limits: { fileSize: 300 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (file.mimetype.startsWith('video/') || ALLOWED_EXT.has(ext)) return cb(null, true);
+    return cb(new Error('Можно загружать только видеофайлы'));
+  },
+});
+
+function handleUpload(req, res, next) {
+  upload.single('video')(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.message });
+    return next();
+  });
+}
+
+function removeUploaded(file) {
+  if (!file) return;
+  fs.unlink(file.path, () => {});
+}
+
+// ---------------------------------------------------------------------------
+// Авторизация
+// ---------------------------------------------------------------------------
+
+app.get('/api/meta', (req, res) => {
+  res.json({ teacherInviteCode: TEACHER_INVITE_CODE, prototype: true });
+});
+
+app.get('/api/me', (req, res) => {
+  const user = currentUser(req);
+  res.json({ user: user ? publicUser(user) : null });
+});
+
+app.post('/api/login', (req, res) => {
+  const email = cleanText(req.body.email, 120).toLowerCase();
+  const password = String(req.body.password ?? '');
+  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+  if (!user || !verifyPassword(password, user.password_hash)) {
+    return res.status(401).json({ error: 'Неверный email или пароль' });
+  }
+  createSession(user.id, res);
+  return res.json({ user: publicUser(user) });
+});
+
+app.post('/api/logout', (req, res) => {
+  const token = parseCookies(req).dzido_session;
+  if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.post('/api/register/teacher', (req, res) => {
+  const name = cleanText(req.body.name, 80);
+  const email = cleanText(req.body.email, 120).toLowerCase();
+  const password = String(req.body.password ?? '');
+  const teamName = cleanText(req.body.teamName, 80);
+  const inviteCode = cleanText(req.body.inviteCode, 40).toUpperCase();
+
+  if (name.length < 2) return res.status(400).json({ error: 'Укажите имя' });
+  if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Некорректный email' });
+  if (password.length < 6) return res.status(400).json({ error: 'Пароль должен быть не короче 6 символов' });
+  if (teamName.length < 2) return res.status(400).json({ error: 'Укажите название команды' });
+  if (inviteCode !== TEACHER_INVITE_CODE.toUpperCase()) {
+    return res.status(403).json({ error: 'Неверный код приглашения школы' });
+  }
+  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+    return res.status(409).json({ error: 'Аккаунт с таким email уже существует' });
+  }
+
+  const now = localDateTime();
+  const result = db.prepare(`
+    INSERT INTO users (role, name, email, password_hash, team_name, team_code, teacher_id, created_at)
+    VALUES ('teacher', ?, ?, ?, NULL, NULL, NULL, ?)
+  `).run(name, email, hashPassword(password), now);
+  const teacherId = Number(result.lastInsertRowid);
+  db.prepare('INSERT INTO teams (teacher_id, name, code, created_at) VALUES (?, ?, ?, ?)')
+    .run(teacherId, teamName, generateTeamCode(), now);
+
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(teacherId);
+  createSession(user.id, res);
+  return res.status(201).json({ user: publicUser(user) });
+});
+
+app.post('/api/register/student', (req, res) => {
+  const name = cleanText(req.body.name, 80);
+  const email = cleanText(req.body.email, 120).toLowerCase();
+  const password = String(req.body.password ?? '');
+  const teamCode = cleanText(req.body.teamCode, 40).toUpperCase();
+
+  if (name.length < 2) return res.status(400).json({ error: 'Укажите имя' });
+  if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Некорректный email' });
+  if (password.length < 6) return res.status(400).json({ error: 'Пароль должен быть не короче 6 символов' });
+
+  const team = db.prepare('SELECT * FROM teams WHERE UPPER(code) = ?').get(teamCode);
+  if (!team) return res.status(404).json({ error: 'Команда с таким кодом не найдена' });
+  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+    return res.status(409).json({ error: 'Аккаунт с таким email уже существует' });
+  }
+
+  const result = db.prepare(`
+    INSERT INTO users (role, name, email, password_hash, team_name, team_code, teacher_id, team_id, created_at)
+    VALUES ('student', ?, ?, ?, NULL, NULL, ?, ?, ?)
+  `).run(name, email, hashPassword(password), team.teacher_id, team.id, localDateTime());
+
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(result.lastInsertRowid));
+  createSession(user.id, res);
+  return res.status(201).json({ user: publicUser(user) });
+});
+
+// ---------------------------------------------------------------------------
+// Кабинет учителя
+// ---------------------------------------------------------------------------
+
+app.get('/api/teacher/overview', requireAuth, requireTeacher, (req, res) => {
+  const teacherId = req.user.id;
+  const today = localDateISO();
+  const stats = getTeamStats(teacherId);
+  const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(teacherId, today);
+  const pendingCount = db.prepare(`
+    SELECT COUNT(*) AS n FROM submissions s JOIN users u ON u.id = s.student_id
+    WHERE u.teacher_id = ? AND s.status = 'pending'
+  `).get(teacherId).n;
+  const activeToday = db.prepare(`
+    SELECT COUNT(DISTINCT s.student_id) AS n FROM submissions s JOIN users u ON u.id = s.student_id
+    WHERE u.teacher_id = ? AND s.created_at LIKE ?
+  `).get(teacherId, `${today}%`).n;
+  const avgRow = db.prepare(`
+    SELECT AVG(s.score) AS avg FROM submissions s JOIN users u ON u.id = s.student_id
+    WHERE u.teacher_id = ? AND s.status = 'approved' AND s.score IS NOT NULL
+  `).get(teacherId);
+  const shopPending = db.prepare(`
+    SELECT COUNT(*) AS n FROM purchases p JOIN users u ON u.id = p.student_id
+    WHERE u.teacher_id = ? AND p.status = 'pending'
+  `).get(teacherId).n;
+
+  const activityRows = db.prepare(`
+    SELECT substr(s.created_at, 1, 10) AS day, COUNT(*) AS n
+    FROM submissions s JOIN users u ON u.id = s.student_id
+    WHERE u.teacher_id = ? AND substr(s.created_at, 1, 10) >= ?
+    GROUP BY day
+  `).all(teacherId, addDays(today, -6));
+  const activityMap = new Map(activityRows.map((r) => [r.day, r.n]));
+  const activity = [];
+  for (let offset = 6; offset >= 0; offset -= 1) {
+    const day = addDays(today, -offset);
+    activity.push({ date: day, count: activityMap.get(day) || 0 });
+  }
+  const teams = getTeams(teacherId);
+
+  res.json({
+    teamName: teams[0] ? teams[0].name : null,
+    teamCode: teams[0] ? teams[0].code : null,
+    teams,
+    teamsCount: teams.length,
+    studentsCount: stats.length,
+    pendingCount,
+    shopPending,
+    activeToday,
+    avgScore: avgRow.avg ? round1(avgRow.avg) : 0,
+    todayTask: task || null,
+    top: stats.slice(0, 3),
+    activity,
+    recentPurchases: db.prepare(`
+      SELECT p.id, p.item_title, p.item_emoji, p.price, p.status, p.created_at,
+             u.name AS student_name, t.name AS team_name
+      FROM purchases p
+      JOIN users u ON u.id = p.student_id
+      LEFT JOIN teams t ON t.id = u.team_id
+      WHERE u.teacher_id = ?
+      ORDER BY p.created_at DESC LIMIT 4
+    `).all(teacherId),
+  });
+});
+
+app.get('/api/teacher/badges', requireAuth, requireTeacher, (req, res) => {
+  const pendingCount = db.prepare(`
+    SELECT COUNT(*) AS n FROM submissions s JOIN users u ON u.id = s.student_id
+    WHERE u.teacher_id = ? AND s.status = 'pending'
+  `).get(req.user.id).n;
+  const shopPending = db.prepare(`
+    SELECT COUNT(*) AS n FROM purchases p JOIN users u ON u.id = p.student_id
+    WHERE u.teacher_id = ? AND p.status = 'pending'
+  `).get(req.user.id).n;
+  res.json({ pendingCount, shopPending });
+});
+
+app.get('/api/teacher/students', requireAuth, requireTeacher, (req, res) => {
+  let teamId = null;
+  if (req.query.teamId !== undefined && req.query.teamId !== '') {
+    teamId = Number(req.query.teamId);
+    if (!Number.isInteger(teamId) || teamId <= 0) {
+      return res.status(400).json({ error: 'Некорректная команда' });
+    }
+    const team = db.prepare('SELECT id FROM teams WHERE id = ? AND teacher_id = ?').get(teamId, req.user.id);
+    if (!team) return res.status(404).json({ error: 'Команда не найдена' });
+  }
+  return res.json({ students: getTeamStats(req.user.id, teamId) });
+});
+
+app.get('/api/teacher/students/:id', requireAuth, requireTeacher, (req, res) => {
+  const id = Number(req.params.id);
+  const student = db.prepare(`
+    SELECT u.id, u.name, u.email, u.created_at, u.team_id, t.name AS team_name
+    FROM users u LEFT JOIN teams t ON t.id = u.team_id
+    WHERE u.id = ? AND u.role = 'student' AND u.teacher_id = ?
+  `).get(id, req.user.id);
+  if (!student) return res.status(404).json({ error: 'Ученик не найден в вашей команде' });
+
+  const stats = getTeamStats(req.user.id).find((s) => s.id === id) || null;
+  const submissions = db.prepare(`
+    SELECT s.id, s.exercise, s.status, s.score, s.teacher_comment, s.student_comment,
+           s.result_value, s.created_at, s.video_path,
+           t.date AS task_date, t.pullups, t.squats, t.run_km
+    FROM submissions s JOIN tasks t ON t.id = s.task_id
+    WHERE s.student_id = ?
+    ORDER BY s.created_at DESC LIMIT 40
+  `).all(id).map(({ video_path: videoPath, ...rest }) => ({
+    ...rest, hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
+  }));
+
+  return res.json({ student, stats, submissions });
+});
+
+app.get('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date) ? req.query.date : localDateISO();
+  const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.id, date);
+  res.json({ task: task || null, date });
+});
+
+app.put('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
+  const date = cleanText(req.body.date, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return res.status(400).json({ error: 'Некорректная дата' });
+  }
+  const pullups = Math.max(0, Math.min(999, Math.round(toNumber(req.body.pullups))));
+  const squats = Math.max(0, Math.min(999, Math.round(toNumber(req.body.squats))));
+  const runKm = Math.max(0, Math.min(99, round1(toNumber(req.body.runKm))));
+  const note = cleanText(req.body.note, 300);
+
+  db.prepare(`
+    INSERT INTO tasks (teacher_id, date, pullups, squats, run_km, note, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(teacher_id, date) DO UPDATE SET
+      pullups = excluded.pullups,
+      squats = excluded.squats,
+      run_km = excluded.run_km,
+      note = excluded.note
+  `).run(req.user.id, date, pullups, squats, runKm, note || null, localDateTime());
+
+  const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.id, date);
+  res.json({ task });
+});
+
+app.get('/api/teacher/tasks', requireAuth, requireTeacher, (req, res) => {
+  const tasks = db.prepare(`
+    SELECT t.*, (SELECT COUNT(*) FROM submissions s WHERE s.task_id = t.id) AS submissions_count
+    FROM tasks t WHERE t.teacher_id = ?
+    ORDER BY t.date DESC LIMIT 30
+  `).all(req.user.id);
+  res.json({ tasks });
+});
+
+app.get('/api/teacher/review', requireAuth, requireTeacher, (req, res) => {
+  const items = db.prepare(`
+    SELECT s.id, s.exercise, s.result_value, s.student_comment, s.created_at, s.video_path,
+           u.id AS student_id, u.name AS student_name, tm.name AS team_name,
+           t.date AS task_date, t.pullups, t.squats, t.run_km
+    FROM submissions s
+    JOIN users u ON u.id = s.student_id
+    LEFT JOIN teams tm ON tm.id = u.team_id
+    JOIN tasks t ON t.id = s.task_id
+    WHERE u.teacher_id = ? AND s.status = 'pending'
+    ORDER BY s.created_at ASC
+  `).all(req.user.id).map(({ video_path: videoPath, ...rest }) => ({
+    ...rest,
+    hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
+  }));
+  res.json({ items });
+});
+
+app.post('/api/teacher/review/:id', requireAuth, requireTeacher, (req, res) => {
+  const id = Number(req.params.id);
+  const submission = db.prepare(`
+    SELECT s.* FROM submissions s JOIN users u ON u.id = s.student_id
+    WHERE s.id = ? AND u.teacher_id = ?
+  `).get(id, req.user.id);
+  if (!submission) return res.status(404).json({ error: 'Сдача не найдена' });
+  if (submission.status !== 'pending') return res.status(409).json({ error: 'Эта сдача уже проверена' });
+
+  const status = req.body.status === 'approved' ? 'approved' : req.body.status === 'rejected' ? 'rejected' : null;
+  if (!status) return res.status(400).json({ error: 'Укажите решение: зачесть или отклонить' });
+
+  const score = status === 'approved' ? Math.round(toNumber(req.body.score)) : null;
+  if (status === 'approved' && (!Number.isFinite(score) || score < 1 || score > 10)) {
+    return res.status(400).json({ error: 'Поставьте оценку от 1 до 10' });
+  }
+  const comment = cleanText(req.body.comment, 500);
+
+  db.prepare(`
+    UPDATE submissions SET status = ?, score = ?, teacher_comment = ?, reviewed_at = ?
+    WHERE id = ?
+  `).run(status, score, comment || null, localDateTime(), id);
+
+  return res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Команды учителя: несколько команд, переименование, свой код у каждой
+// ---------------------------------------------------------------------------
+
+app.get('/api/teacher/teams', requireAuth, requireTeacher, (req, res) => {
+  res.json({ teams: getTeams(req.user.id) });
+});
+
+app.post('/api/teacher/teams', requireAuth, requireTeacher, (req, res) => {
+  const name = cleanText(req.body.name, 80);
+  if (name.length < 2) return res.status(400).json({ error: 'Название команды — минимум 2 символа' });
+  const sameName = db.prepare(`
+    SELECT id FROM teams WHERE teacher_id = ? AND LOWER(name) = LOWER(?)
+  `).get(req.user.id, name);
+  if (sameName) return res.status(409).json({ error: 'Команда с таким названием уже есть' });
+
+  let code = normalizeTeamCode(req.body.code);
+  if (code) {
+    if (!/^[A-Z0-9-]{4,20}$/.test(code)) {
+      return res.status(400).json({ error: 'Код: 4–20 символов, латиница, цифры и дефис' });
+    }
+    if (teamCodeTaken(code)) return res.status(409).json({ error: 'Этот код уже занят другой командой' });
+  } else {
+    code = generateTeamCode();
+  }
+
+  const result = db.prepare(`
+    INSERT INTO teams (teacher_id, name, code, created_at) VALUES (?, ?, ?, ?)
+  `).run(req.user.id, name, code, localDateTime());
+  const team = getTeams(req.user.id).find((t) => t.id === Number(result.lastInsertRowid));
+  return res.status(201).json({ team });
+});
+
+app.patch('/api/teacher/teams/:id', requireAuth, requireTeacher, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM teams WHERE id = ? AND teacher_id = ?').get(id, req.user.id);
+  if (!existing) return res.status(404).json({ error: 'Команда не найдена' });
+
+  let name = existing.name;
+  let code = existing.code;
+
+  if (req.body.name !== undefined) {
+    name = cleanText(req.body.name, 80);
+    if (name.length < 2) return res.status(400).json({ error: 'Название команды — минимум 2 символа' });
+    const sameName = db.prepare(`
+      SELECT id FROM teams WHERE teacher_id = ? AND LOWER(name) = LOWER(?) AND id != ?
+    `).get(req.user.id, name, id);
+    if (sameName) return res.status(409).json({ error: 'Команда с таким названием уже есть' });
+  }
+
+  if (req.body.code !== undefined) {
+    code = normalizeTeamCode(req.body.code);
+    if (code) {
+      if (!/^[A-Z0-9-]{4,20}$/.test(code)) {
+        return res.status(400).json({ error: 'Код: 4–20 символов, латиница, цифры и дефис' });
+      }
+      if (teamCodeTaken(code, id)) return res.status(409).json({ error: 'Этот код уже занят другой командой' });
+    } else {
+      code = generateTeamCode();
+    }
+  }
+
+  db.prepare('UPDATE teams SET name = ?, code = ? WHERE id = ?').run(name, code, id);
+  const team = getTeams(req.user.id).find((t) => t.id === id);
+  return res.json({ team });
+});
+
+app.delete('/api/teacher/teams/:id', requireAuth, requireTeacher, (req, res) => {
+  const id = Number(req.params.id);
+  const team = db.prepare('SELECT id FROM teams WHERE id = ? AND teacher_id = ?').get(id, req.user.id);
+  if (!team) return res.status(404).json({ error: 'Команда не найдена' });
+  const total = db.prepare('SELECT COUNT(*) AS n FROM teams WHERE teacher_id = ?').get(req.user.id).n;
+  if (total <= 1) return res.status(409).json({ error: 'У учителя должна остаться хотя бы одна команда' });
+  const students = db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'student' AND team_id = ?").get(id).n;
+  if (students > 0) return res.status(409).json({ error: 'В команде есть ученики — удалить её нельзя' });
+  db.prepare('DELETE FROM teams WHERE id = ?').run(id);
+  return res.json({ ok: true });
+});
+
+app.delete('/api/teacher/students/:id', requireAuth, requireTeacher, (req, res) => {
+  const id = Number(req.params.id);
+  const student = db.prepare(`
+    SELECT id FROM users WHERE id = ? AND role = 'student' AND teacher_id = ?
+  `).get(id, req.user.id);
+  if (!student) return res.status(404).json({ error: 'Ученик не найден в вашей команде' });
+  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  return res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Магазин подарков (учитель)
+// ---------------------------------------------------------------------------
+
+function shopItemPublic(row, pendingCount = 0) {
+  return {
+    id: row.id,
+    title: row.title,
+    description: row.description,
+    emoji: row.emoji,
+    price: row.price,
+    stock: row.stock,
+    isActive: Boolean(row.is_active),
+    pendingCount,
+  };
+}
+
+app.get('/api/teacher/shop', requireAuth, requireTeacher, (req, res) => {
+  const items = db.prepare(`
+    SELECT si.*,
+      (SELECT COUNT(*) FROM purchases p WHERE p.item_id = si.id AND p.status = 'pending') AS pending_count
+    FROM shop_items si WHERE si.teacher_id = ?
+    ORDER BY si.is_active DESC, si.price ASC, si.id ASC
+  `).all(req.user.id).map((row) => shopItemPublic(row, row.pending_count));
+
+  const purchases = db.prepare(`
+    SELECT p.*, u.name AS student_name, t.name AS team_name
+    FROM purchases p
+    JOIN users u ON u.id = p.student_id
+    LEFT JOIN teams t ON t.id = u.team_id
+    WHERE u.teacher_id = ?
+    ORDER BY p.created_at DESC LIMIT 40
+  `).all(req.user.id);
+
+  res.json({ items, purchases });
+});
+
+function readShopItem(body) {
+  const title = cleanText(body.title, 80);
+  const description = cleanText(body.description, 240);
+  const emoji = cleanText(body.emoji, 8) || '🎁';
+  const price = Math.round(toNumber(body.price));
+  const stockRaw = String(body.stock ?? '').trim();
+  const stock = stockRaw === '' ? null : Math.max(0, Math.round(toNumber(stockRaw)));
+  const isActive = body.isActive === undefined ? true : Boolean(body.isActive);
+
+  if (title.length < 2) return { error: 'Название подарка слишком короткое' };
+  if (!Number.isFinite(price) || price < 1 || price > 9999) return { error: 'Цена должна быть от 1 до 9999 баллов' };
+  if (stock !== null && stock < 1) return { error: 'Остаток должен быть больше нуля или пустым' };
+  return { title, description, emoji, price, stock, isActive };
+}
+
+app.post('/api/teacher/shop', requireAuth, requireTeacher, (req, res) => {
+  const data = readShopItem(req.body);
+  if (data.error) return res.status(400).json({ error: data.error });
+  const result = db.prepare(`
+    INSERT INTO shop_items (teacher_id, title, description, emoji, price, stock, is_active, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(req.user.id, data.title, data.description || null, data.emoji, data.price, data.stock, data.isActive ? 1 : 0, localDateTime());
+  const row = db.prepare('SELECT * FROM shop_items WHERE id = ?').get(Number(result.lastInsertRowid));
+  return res.status(201).json({ item: shopItemPublic(row) });
+});
+
+app.patch('/api/teacher/shop/:id', requireAuth, requireTeacher, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM shop_items WHERE id = ? AND teacher_id = ?').get(id, req.user.id);
+  if (!existing) return res.status(404).json({ error: 'Подарок не найден' });
+
+  if (Object.keys(req.body).length === 1 && req.body.isActive !== undefined) {
+    db.prepare('UPDATE shop_items SET is_active = ? WHERE id = ?').run(req.body.isActive ? 1 : 0, id);
+    const row = db.prepare('SELECT * FROM shop_items WHERE id = ?').get(id);
+    return res.json({ item: shopItemPublic(row) });
+  }
+
+  const data = readShopItem({ ...shopItemPublic(existing), ...req.body });
+  if (data.error) return res.status(400).json({ error: data.error });
+  db.prepare(`
+    UPDATE shop_items SET title = ?, description = ?, emoji = ?, price = ?, stock = ?, is_active = ?
+    WHERE id = ?
+  `).run(data.title, data.description || null, data.emoji, data.price, data.stock, data.isActive ? 1 : 0, id);
+  const row = db.prepare('SELECT * FROM shop_items WHERE id = ?').get(id);
+  return res.json({ item: shopItemPublic(row) });
+});
+
+app.delete('/api/teacher/shop/:id', requireAuth, requireTeacher, (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT id FROM shop_items WHERE id = ? AND teacher_id = ?').get(id, req.user.id);
+  if (!existing) return res.status(404).json({ error: 'Подарок не найден' });
+  db.prepare('DELETE FROM shop_items WHERE id = ?').run(id);
+  return res.json({ ok: true });
+});
+
+app.get('/api/teacher/purchases', requireAuth, requireTeacher, (req, res) => {
+  const status = ['pending', 'fulfilled', 'rejected'].includes(req.query.status) ? req.query.status : null;
+  const rows = status
+    ? db.prepare(`
+        SELECT p.*, u.name AS student_name, t.name AS team_name
+        FROM purchases p
+        JOIN users u ON u.id = p.student_id
+        LEFT JOIN teams t ON t.id = u.team_id
+        WHERE u.teacher_id = ? AND p.status = ? ORDER BY p.created_at DESC LIMIT 100
+      `).all(req.user.id, status)
+    : db.prepare(`
+        SELECT p.*, u.name AS student_name, t.name AS team_name
+        FROM purchases p
+        JOIN users u ON u.id = p.student_id
+        LEFT JOIN teams t ON t.id = u.team_id
+        WHERE u.teacher_id = ? ORDER BY p.created_at DESC LIMIT 100
+      `).all(req.user.id);
+  res.json({ purchases: rows });
+});
+
+app.post('/api/teacher/purchases/:id', requireAuth, requireTeacher, (req, res) => {
+  const id = Number(req.params.id);
+  const purchase = db.prepare(`
+    SELECT p.* FROM purchases p JOIN users u ON u.id = p.student_id
+    WHERE p.id = ? AND u.teacher_id = ?
+  `).get(id, req.user.id);
+  if (!purchase) return res.status(404).json({ error: 'Заказ не найден' });
+  if (purchase.status !== 'pending') return res.status(409).json({ error: 'Этот заказ уже обработан' });
+
+  const status = req.body.status === 'fulfilled' ? 'fulfilled'
+    : req.body.status === 'rejected' ? 'rejected' : null;
+  if (!status) return res.status(400).json({ error: 'Укажите решение: выдать или отклонить' });
+
+  db.prepare('UPDATE purchases SET status = ?, resolved_at = ? WHERE id = ?')
+    .run(status, localDateTime(), id);
+
+  // При отклонении возвращаем остаток на складе.
+  if (status === 'rejected' && purchase.item_id) {
+    db.prepare('UPDATE shop_items SET stock = stock + 1 WHERE id = ? AND stock IS NOT NULL')
+      .run(purchase.item_id);
+  }
+
+  return res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------------------
+// Кабинет ученика
+// ---------------------------------------------------------------------------
+
+app.get('/api/student/today', requireAuth, requireStudent, (req, res) => {
+  const today = localDateISO();
+  const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.teacher_id, today);
+  const submissions = task
+    ? db.prepare(`
+        SELECT id, exercise, result_value, student_comment, status, score, teacher_comment, created_at, video_path
+        FROM submissions WHERE student_id = ? AND task_id = ?
+        ORDER BY created_at DESC
+      `).all(req.user.id, task.id)
+    : [];
+  const me = getTeamStats(req.user.teacher_id, req.user.team_id).find((s) => s.id === req.user.id) || null;
+
+  res.json({
+    date: today,
+    task: task || null,
+    submissions: submissions.map(({ video_path: videoPath, ...rest }) => ({ ...rest, hasVideo: Boolean(videoPath) })),
+    stats: me
+      ? { points: me.points, spent: me.spent, balance: me.balance, streak: me.streak, rank: me.rank }
+      : { points: 0, spent: 0, balance: 0, streak: 0, rank: null },
+  });
+});
+
+app.post('/api/student/submissions', requireAuth, requireStudent, handleUpload, (req, res) => {
+  const cleanup = (status, message) => {
+    removeUploaded(req.file);
+    return res.status(status).json({ error: message });
+  };
+
+  const exercise = String(req.body.exercise || '');
+  if (!['pullups', 'squats', 'run'].includes(exercise)) return cleanup(400, 'Неизвестное упражнение');
+
+  const today = localDateISO();
+  const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.teacher_id, today);
+  if (!task) return cleanup(400, 'На сегодня задание ещё не выдано');
+  if (exerciseNorm(task, exercise) <= 0) return cleanup(400, 'Это упражнение не входит в задание на сегодня');
+  if (!req.file) return cleanup(400, 'Прикрепите видео с выполнением');
+
+  const existing = db.prepare(`
+    SELECT status FROM submissions WHERE student_id = ? AND task_id = ? AND exercise = ?
+    ORDER BY created_at DESC LIMIT 1
+  `).get(req.user.id, task.id, exercise);
+  if (existing && existing.status === 'pending') return cleanup(409, 'Видео уже на проверке');
+  if (existing && existing.status === 'approved') return cleanup(409, 'Это упражнение уже зачтено');
+
+  const resultValue = req.body.resultValue === '' || req.body.resultValue == null
+    ? null : Math.max(0, round1(toNumber(req.body.resultValue)));
+  const comment = cleanText(req.body.comment, 500);
+
+  const result = db.prepare(`
+    INSERT INTO submissions (student_id, task_id, exercise, video_path, result_value, student_comment, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+  `).run(req.user.id, task.id, exercise, req.file.filename, resultValue, comment || null, localDateTime());
+
+  return res.status(201).json({ id: Number(result.lastInsertRowid), ok: true });
+});
+
+app.get('/api/student/ranking', requireAuth, requireStudent, (req, res) => {
+  const leaderboard = getTeamStats(req.user.teacher_id, req.user.team_id);
+  const team = db.prepare('SELECT name FROM teams WHERE id = ?').get(req.user.team_id);
+  const teacher = db.prepare('SELECT name FROM users WHERE id = ?').get(req.user.teacher_id);
+  res.json({
+    leaderboard,
+    me: leaderboard.find((s) => s.id === req.user.id) || null,
+    teamName: team ? team.name : null,
+    teacherName: teacher ? teacher.name : null,
+  });
+});
+
+app.get('/api/student/history', requireAuth, requireStudent, (req, res) => {
+  const items = db.prepare(`
+    SELECT s.id, s.exercise, s.status, s.score, s.teacher_comment, s.student_comment,
+           s.result_value, s.created_at, s.video_path,
+           t.date AS task_date, t.pullups, t.squats, t.run_km
+    FROM submissions s JOIN tasks t ON t.id = s.task_id
+    WHERE s.student_id = ?
+    ORDER BY s.created_at DESC LIMIT 100
+  `).all(req.user.id).map(({ video_path: videoPath, ...rest }) => ({
+    ...rest, hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
+  }));
+  res.json({ items });
+});
+
+// ---------------------------------------------------------------------------
+// Магазин подарков (ученик)
+// ---------------------------------------------------------------------------
+
+app.get('/api/student/shop', requireAuth, requireStudent, (req, res) => {
+  const balance = getStudentBalance(req.user.id);
+  const items = db.prepare(`
+    SELECT * FROM shop_items WHERE teacher_id = ? AND is_active = 1
+    ORDER BY price ASC, id ASC
+  `).all(req.user.teacher_id).map((row) => shopItemPublic(row));
+
+  const purchases = db.prepare(`
+    SELECT id, item_title, item_emoji, price, status, created_at, resolved_at
+    FROM purchases WHERE student_id = ?
+    ORDER BY created_at DESC LIMIT 30
+  `).all(req.user.id);
+
+  res.json({ ...balance, items, purchases });
+});
+
+app.post('/api/student/shop/:id/buy', requireAuth, requireStudent, (req, res) => {
+  const itemId = Number(req.params.id);
+  const item = db.prepare('SELECT * FROM shop_items WHERE id = ? AND teacher_id = ?').get(itemId, req.user.teacher_id);
+  if (!item || !item.is_active) return res.status(404).json({ error: 'Подарок недоступен' });
+  if (item.stock !== null && item.stock <= 0) return res.status(409).json({ error: 'Подарки закончились' });
+
+  const { balance } = getStudentBalance(req.user.id);
+  if (balance < item.price) {
+    return res.status(409).json({ error: `Не хватает ${item.price - balance} баллов. Сдайте ещё видео!` });
+  }
+
+  const result = db.prepare(`
+    INSERT INTO purchases (student_id, item_id, item_title, item_emoji, price, status, created_at)
+    VALUES (?, ?, ?, ?, ?, 'pending', ?)
+  `).run(req.user.id, item.id, item.title, item.emoji, item.price, localDateTime());
+
+  if (item.stock !== null) {
+    db.prepare('UPDATE shop_items SET stock = stock - 1 WHERE id = ?').run(item.id);
+  }
+
+  const updated = getStudentBalance(req.user.id);
+  return res.status(201).json({ id: Number(result.lastInsertRowid), ...updated });
+});
+
+app.get('/api/student/purchases', requireAuth, requireStudent, (req, res) => {
+  const purchases = db.prepare(`
+    SELECT id, item_title, item_emoji, price, status, created_at, resolved_at
+    FROM purchases WHERE student_id = ?
+    ORDER BY created_at DESC LIMIT 50
+  `).all(req.user.id);
+  res.json({ purchases, ...getStudentBalance(req.user.id) });
+});
+
+// ---------------------------------------------------------------------------
+// Видео с проверкой доступа
+// ---------------------------------------------------------------------------
+
+app.get('/api/submissions/:id/video', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const submission = db.prepare(`
+    SELECT s.video_path, s.student_id, u.teacher_id
+    FROM submissions s JOIN users u ON u.id = s.student_id
+    WHERE s.id = ?
+  `).get(id);
+  if (!submission) return res.status(404).json({ error: 'Видео не найдено' });
+
+  const isOwner = req.user.role === 'student' && req.user.id === submission.student_id;
+  const isTeacher = req.user.role === 'teacher' && req.user.id === submission.teacher_id;
+  if (!isOwner && !isTeacher) return res.status(403).json({ error: 'Нет доступа к этому видео' });
+  if (!submission.video_path) return res.status(404).json({ error: 'К этой сдаче видео не приложено' });
+
+  const file = path.join(UPLOAD_DIR, path.basename(submission.video_path));
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'Файл не найден' });
+  return res.sendFile(file);
+});
+
+// ---------------------------------------------------------------------------
+// Ошибки
+// ---------------------------------------------------------------------------
+
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: 'Метод не найден' });
+});
+
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.statusCode || err.status || 500;
+  if (status >= 500) console.error(err);
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Некорректный JSON в запросе' });
+  }
+  return res.status(status).json({
+    error: status >= 500 ? 'Внутренняя ошибка сервера' : (err.expose ? err.message : 'Ошибка запроса'),
+  });
+});
+
+app.listen(PORT, () => {
+  console.log(`\n  ДЗИДО · школа единоборств`);
+  console.log(`  Прототип запущен: http://localhost:${PORT}\n`);
+});
