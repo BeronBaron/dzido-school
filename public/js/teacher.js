@@ -313,7 +313,7 @@ const Teacher = {
     };
     const norm = sub.exercise_norm != null
       ? sub.exercise_norm
-      : normFor({ pullups: sub.pullups, squats: sub.squats, run_km: sub.run_km }, sub.exercise);
+      : normFor({ pullups: sub.pullups, squats: sub.squats, run_m: sub.run_m }, sub.exercise);
     return `<div class="sub-row">
       <span class="exercise-icon exercise-icon--sm">${icon(meta.icon)}</span>
       <div class="grow">
@@ -551,8 +551,8 @@ const Teacher = {
                 <input class="input" type="number" name="squats" min="0" max="999" value="${task ? task.squats : ''}" placeholder="50">
               </label>
               <label class="field">
-                <span>${icon('run')} Бег, км</span>
-                <input class="input" type="number" name="runKm" min="0" max="99" step="0.1" value="${task ? task.run_km : ''}" placeholder="2">
+                <span>${icon('run')} Бег, м</span>
+                <input class="input" type="number" name="runM" min="0" max="999999" step="1" value="${task ? task.run_m : ''}" placeholder="2000">
               </label>
             </div>
 
@@ -567,6 +567,7 @@ const Teacher = {
               <p class="field-hint">Любое упражнение кроме базовых: отжимания, планка, прыжки на скакалке. Укажите название, норму и единицу измерения.</p>
               <datalist id="unit-options">
                 <option value="раз"></option>
+                <option value="м"></option>
                 <option value="км"></option>
                 <option value="сек"></option>
                 <option value="мин"></option>
@@ -616,7 +617,7 @@ const Teacher = {
       </label>
       <label class="field">
         <span>Норма</span>
-        <input class="input" type="number" name="customNorm" required min="0.1" max="9999" step="0.1" value="${row.norm != null ? esc(row.norm) : ''}" placeholder="30">
+        <input class="input" type="number" name="customNorm" required min="1" max="999999" step="1" value="${row.norm != null ? esc(row.norm) : ''}" placeholder="30">
       </label>
       <label class="field">
         <span>Единица</span>
@@ -630,7 +631,7 @@ const Teacher = {
     const chips = UI.taskExercises(t, { onlyPositive: true }).map((ex) => {
       if (ex.key === 'pullups') return `<span>${fmtNum(ex.norm)} подт.</span>`;
       if (ex.key === 'squats') return `<span>${fmtNum(ex.norm)} прис.</span>`;
-      if (ex.key === 'run') return `<span>${fmtNum(ex.norm)} км</span>`;
+      if (ex.key === 'run') return `<span>${UI.normText(ex.norm, ex.unit)}</span>`;
       return `<span>${esc(ex.label)} · ${fmtNum(ex.norm)} ${esc(ex.unit)}</span>`;
     }).join('');
     return `<button class="task-history__row ${t.date === activeDate ? 'is-active' : ''}" data-action="task-open" data-date="${t.date}">
@@ -681,7 +682,7 @@ const Teacher = {
         date,
         pullups: fd.get('pullups'),
         squats: fd.get('squats'),
-        runKm: fd.get('runKm'),
+        runM: fd.get('runM'),
         note: fd.get('note'),
         customExercises,
       });
@@ -700,7 +701,7 @@ const Teacher = {
     if (!task || !form) return toast('На вчера задание не найдено', 'error');
     form.querySelector('[name="pullups"]').value = task.pullups;
     form.querySelector('[name="squats"]').value = task.squats;
-    form.querySelector('[name="runKm"]').value = task.run_km;
+    form.querySelector('[name="runM"]').value = task.run_m;
     form.querySelector('[name="note"]').value = task.note || '';
     const customRows = UI.taskExercises(task).filter((ex) => !ex.builtin).map((ex) => ({
       id: null, label: ex.label, norm: ex.norm, unit: ex.unit,
@@ -741,7 +742,7 @@ const Teacher = {
     };
     const norm = item.exercise_norm != null
       ? item.exercise_norm
-      : normFor({ pullups: item.pullups, squats: item.squats, run_km: item.run_km }, item.exercise);
+      : normFor({ pullups: item.pullups, squats: item.squats, run_m: item.run_m }, item.exercise);
     return `<article class="card review-card" data-review-id="${item.id}">
       <div class="review-head">
         <div class="row">
@@ -763,10 +764,8 @@ const Teacher = {
       <div class="review-form">
         <div class="field field--score">
           <span>Оценка техники (1–10)</span>
-          <input class="input" type="number" name="score" min="1" max="10" step="1" value="8" inputmode="numeric" aria-label="Оценка от 1 до 10">
-          <div class="score-quick" role="group" aria-label="Оценка от 1 до 10">
-            ${Array.from({ length: 10 }, (_, i) => i + 1).map((n) => `<button type="button" class="score-chip ${n === 8 ? 'is-active' : ''}" data-action="set-score" data-score="${n}">${n}</button>`).join('')}
-          </div>
+          <input class="input" type="number" name="score" min="1" max="10" step="1" value="8" inputmode="numeric" aria-label="Оценка от 1 до 10" aria-describedby="score-error-${item.id}">
+          <p class="field-error hidden" id="score-error-${item.id}" data-score-error role="alert"></p>
         </div>
         <label class="field grow">
           <span>Комментарий ученику</span>
@@ -784,12 +783,19 @@ const Teacher = {
     const card = el.closest('[data-review-id]');
     const id = Number(el.dataset.id);
     const decision = el.dataset.decision;
-    const score = card?.querySelector('[name="score"]')?.value;
+    const score = card?.querySelector('[name="score"]')?.value ?? '';
     const comment = card?.querySelector('[name="comment"]')?.value || '';
-    const scoreNum = Number(score);
-    if (decision === 'approved' && (!Number.isInteger(scoreNum) || scoreNum < 1 || scoreNum > 10)) {
-      return toast('Поставьте оценку от 1 до 10', 'error');
+    const error = decision === 'approved' ? UI.scoreError(score) : '';
+    if (error) {
+      const box = card?.querySelector('[data-score-error]');
+      if (box) {
+        box.textContent = error;
+        box.classList.remove('hidden');
+      }
+      card?.querySelector('[name="score"]')?.classList.add('is-invalid');
+      return toast(error, 'error');
     }
+    const scoreNum = Number(score);
     setBusy(el, true);
     try {
       await API.teacherReviewSubmit(id, {
@@ -1053,13 +1059,6 @@ const Teacher = {
       case 'task-add-exercise': return this.addCustomExercise(el);
       case 'task-remove-exercise': return this.removeCustomExercise(el);
       case 'review-submit': return this.submitReview(el);
-      case 'set-score': {
-        const card = el.closest('[data-review-id]');
-        if (!card) return undefined;
-        card.querySelector('[name="score"]').value = el.dataset.score;
-        card.querySelectorAll('.score-chip').forEach((chip) => chip.classList.toggle('is-active', chip === el));
-        return undefined;
-      }
       case 'team-select': {
         state.teamId = Number(el.dataset.id) || null;
         return navigate('team');

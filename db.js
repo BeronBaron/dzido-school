@@ -46,7 +46,7 @@ db.exec(`
     date TEXT NOT NULL,
     pullups INTEGER NOT NULL DEFAULT 0,
     squats INTEGER NOT NULL DEFAULT 0,
-    run_km REAL NOT NULL DEFAULT 0,
+    run_m REAL NOT NULL DEFAULT 0,
     note TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (teacher_id, date)
@@ -170,6 +170,31 @@ db.exec(`
   }
 })();
 
+// Бег раньше хранился в километрах (tasks.run_km). Теперь основная единица —
+// метры (tasks.run_m), а километры показываются в интерфейсе только для
+// значений от 1000 м. Конвертируем существующую базу один раз.
+(function migrateRunDistanceToMeters() {
+  const cols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
+  if (cols.includes('run_m') || !cols.includes('run_km')) return;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec('ALTER TABLE tasks RENAME COLUMN run_km TO run_m');
+    db.exec('UPDATE tasks SET run_m = ROUND(run_m * 1000)');
+    db.exec(`
+      UPDATE submissions
+      SET exercise_norm = CASE WHEN exercise_norm IS NULL THEN NULL ELSE ROUND(exercise_norm * 1000) END,
+          result_value = CASE WHEN result_value IS NULL THEN NULL ELSE ROUND(result_value * 1000) END,
+          exercise_unit = 'м'
+      WHERE exercise = 'run'
+    `);
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch (rollbackErr) { /* ignore */ }
+    throw err;
+  }
+})();
+
 const TEACHER_INVITE_CODE = process.env.TEACHER_INVITE_CODE || 'DZIDO-2026';
 
 function hashPassword(password) {
@@ -245,7 +270,7 @@ function seed() {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertTask = db.prepare(`
-    INSERT INTO tasks (teacher_id, date, pullups, squats, run_km, note, created_at)
+    INSERT INTO tasks (teacher_id, date, pullups, squats, run_m, note, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
   const insertSubmission = db.prepare(`
@@ -280,12 +305,12 @@ function seed() {
       const step = 6 - offset;
       const pullups = 12 + (step % 3) * 2;
       const squats = 40 + (step % 4) * 10;
-      const runKm = 1.5 + (step % 3) * 0.5;
+      const runM = 1500 + (step % 3) * 500;
       const note = offset === 0
         ? 'Снимайте полностью корпус в кадре. Бег — с видимым маршрутом или трекером.'
         : 'Плановая тренировка команды';
-      const taskId = Number(insertTask.run(coachId, date, pullups, squats, runKm, note, `${date}T08:00:00`).lastInsertRowid);
-      taskByDate.set(date, { id: taskId, pullups, squats, runKm });
+      const taskId = Number(insertTask.run(coachId, date, pullups, squats, runM, note, `${date}T08:00:00`).lastInsertRowid);
+      taskByDate.set(date, { id: taskId, pullups, squats, runM });
     }
 
     const todayTask = taskByDate.get(today);
@@ -296,7 +321,7 @@ function seed() {
     const metaFor = (task, exercise) => {
       if (exercise === 'pullups') return { label: 'Подтягивания', unit: 'раз', icon: 'pullups', norm: task.pullups };
       if (exercise === 'squats') return { label: 'Приседания', unit: 'раз', icon: 'squats', norm: task.squats };
-      if (exercise === 'run') return { label: 'Бег', unit: 'км', icon: 'run', norm: task.runKm };
+      if (exercise === 'run') return { label: 'Бег', unit: 'м', icon: 'run', norm: task.runM };
       return { label: 'Отжимания', unit: 'раз', icon: 'dumbbell', norm: 30 };
     };
 
@@ -314,7 +339,7 @@ function seed() {
           const approved = (si + offset + k) % 9 !== 0;
           const score = approved ? 5 + ((si * 3 + offset + k * 2) % 6) : null;
           const resultValue = exercise === 'run'
-            ? task.runKm + (k === 0 ? 0 : 0.5)
+            ? task.runM + (k === 0 ? 0 : 500)
             : exercise === 'pullups' ? 10 + ((si + offset) % 6) : 35 + ((si + offset) % 25);
           insertSubmission.run(
             studentId, task.id, exercise, meta.label, meta.unit, meta.icon, meta.norm,
@@ -346,9 +371,9 @@ function seed() {
       'pending', null, null, `${today}T10:40:00`, null,
     );
     insertSubmission.run(
-      students[3], todayTask.id, 'run', 'Бег', 'км', 'run', todayTask.runKm,
-      null, 1.2, 'Пробежала 1,2 км, дальше не смогла.',
-      'rejected', null, 'Нужна дистанция не меньше 2 км. Попробуй ещё раз.', `${today}T08:30:00`, `${today}T09:00:00`,
+      students[3], todayTask.id, 'run', 'Бег', 'м', 'run', todayTask.runM,
+      null, 1200, 'Пробежала 1200 м, дальше не смогла.',
+      'rejected', null, `Нужна дистанция не меньше ${todayTask.runM} м. Попробуй ещё раз.`, `${today}T08:30:00`, `${today}T09:00:00`,
     );
 
     db.exec('COMMIT');
@@ -414,8 +439,8 @@ function ensureDemoToday() {
   const exists = db.prepare('SELECT id FROM tasks WHERE teacher_id = ? AND date = ?').get(demo.id, today);
   if (exists) return;
   db.prepare(`
-    INSERT INTO tasks (teacher_id, date, pullups, squats, run_km, note, created_at)
-    VALUES (?, ?, 15, 50, 2, 'Плановая тренировка команды', ?)
+    INSERT INTO tasks (teacher_id, date, pullups, squats, run_m, note, created_at)
+    VALUES (?, ?, 15, 50, 2000, 'Плановая тренировка команды', ?)
   `).run(demo.id, today, `${today}T08:00:00`);
 }
 

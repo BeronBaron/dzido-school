@@ -55,7 +55,7 @@ const WEEKDAYS = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
 const EXERCISES = {
   pullups: { label: 'Подтягивания', unit: 'раз', icon: 'pullups' },
   squats: { label: 'Приседания', unit: 'раз', icon: 'squats' },
-  run: { label: 'Бег', unit: 'км', icon: 'run' },
+  run: { label: 'Бег', unit: 'м', icon: 'run' },
 };
 
 const NAV_ITEMS = {
@@ -224,7 +224,7 @@ function taskExercises(task, opts = {}) {
     list = [
       { key: 'pullups', label: 'Подтягивания', unit: 'раз', icon: 'pullups', norm: task.pullups || 0, builtin: true },
       { key: 'squats', label: 'Приседания', unit: 'раз', icon: 'squats', norm: task.squats || 0, builtin: true },
-      { key: 'run', label: 'Бег', unit: 'км', icon: 'run', norm: task.run_km || 0, builtin: true },
+      { key: 'run', label: 'Бег', unit: 'м', icon: 'run', norm: task.run_m || 0, builtin: true },
     ];
   }
   return opts.onlyPositive ? list.filter((ex) => Number(ex.norm) > 0) : list;
@@ -234,14 +234,30 @@ function normFor(task, exercise) {
   if (!task) return 0;
   if (exercise === 'pullups') return task.pullups || 0;
   if (exercise === 'squats') return task.squats || 0;
-  if (exercise === 'run') return task.run_km || 0;
+  if (exercise === 'run') return task.run_m || 0;
   const found = (task.exercises || []).find((ex) => ex.key === exercise);
   return found ? Number(found.norm) || 0 : 0;
 }
 
 function normText(value, exerciseOrUnit) {
-  const unit = EXERCISES[exerciseOrUnit] ? EXERCISES[exerciseOrUnit].unit : String(exerciseOrUnit || '');
-  return `${fmtNum(value)} ${unit}`.trim();
+  let unit = EXERCISES[exerciseOrUnit] ? EXERCISES[exerciseOrUnit].unit : String(exerciseOrUnit || '');
+  let n = Number(value);
+  if (unit === 'м' && Number.isFinite(n) && n >= 1000) {
+    unit = 'км';
+    n /= 1000;
+  }
+  return `${fmtNum(n)} ${unit}`.trim();
+}
+
+function scoreError(value) {
+  const raw = String(value ?? '').trim();
+  if (raw === '') return 'Поставьте оценку от 1 до 10';
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 'Поставьте оценку от 1 до 10';
+  if (n < 1) return 'Меньше 1 нельзя';
+  if (n > 10) return 'Больше 10 нельзя';
+  if (!Number.isInteger(n)) return 'Оценка должна быть целым числом от 1 до 10';
+  return '';
 }
 
 function statusChip(status, score) {
@@ -605,6 +621,7 @@ const UI = {
   taskExercises,
   normFor,
   normText,
+  scoreError,
   statusChip,
   orderChip,
   toast,

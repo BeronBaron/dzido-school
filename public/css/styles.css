@@ -1292,21 +1292,8 @@ textarea.input { resize: vertical; min-height: 46px; }
 .meta-pill--quote { font-family: var(--serif); font-style: italic; }
 .review-form { display: grid; grid-template-columns: 158px 1fr; gap: 12px; border-top: 1px dashed var(--line-strong); padding-top: 15px; }
 .field--score .input { text-align: center; font-family: var(--display); font-stretch: 85%; font-weight: 700; font-size: 1.25rem; }
-.score-quick { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
-.score-chip {
-  padding: 6px 0;
-  min-height: 30px;
-  border-radius: 3px;
-  font-family: var(--mono);
-  font-size: 0.7rem;
-  font-weight: 600;
-  background: var(--surface);
-  border: 1px solid var(--line-strong);
-  color: var(--muted);
-  transition: background 0.15s, color 0.15s, border-color 0.15s;
-}
-.score-chip:hover { border-color: var(--border-strong); color: var(--ink); }
-.score-chip.is-active { background: var(--panel); border-color: var(--panel); color: var(--hi); }
+.field-error { margin: 0; color: var(--danger-text); font-size: 0.72rem; line-height: 1.35; }
+.input.is-invalid { border-color: var(--danger-text); box-shadow: 3px 3px 0 var(--accent-ring); }
 .review-actions { grid-column: 1 / -1; }
 
 /* ---------- видео ---------- */

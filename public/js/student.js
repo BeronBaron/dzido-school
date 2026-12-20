@@ -146,7 +146,7 @@ const Student = {
         <div id="upload-preview" class="upload-preview hidden"></div>
         <label class="field">
           <span>Ваш результат (${esc(meta.unit)})</span>
-          <input class="input" type="number" name="resultValue" min="0" step="0.1" placeholder="Например, ${fmtNum(meta.norm)}">
+          <input class="input" type="number" name="resultValue" min="0" step="1" placeholder="Например, ${fmtNum(meta.norm)}">
         </label>
         <label class="field">
           <span>Комментарий учителю (необязательно)</span>
@@ -400,7 +400,7 @@ const Student = {
     };
     const norm = item.exercise_norm != null
       ? item.exercise_norm
-      : normFor({ pullups: item.pullups, squats: item.squats, run_km: item.run_km }, item.exercise);
+      : normFor({ pullups: item.pullups, squats: item.squats, run_m: item.run_m }, item.exercise);
     return `<div class="card sub-row">
       <span class="exercise-icon exercise-icon--sm">${icon(meta.icon)}</span>
       <div class="grow">

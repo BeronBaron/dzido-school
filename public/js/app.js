@@ -193,12 +193,16 @@ document.addEventListener('input', (event) => {
   const el = event.target;
   if (el.matches('[name="score"]')) {
     const card = el.closest('[data-review-id]');
-    if (card) {
-      const value = String(el.value);
-      card.querySelectorAll('.score-chip').forEach((chip) => {
-        chip.classList.toggle('is-active', chip.dataset.score === value);
-      });
+    if (!card) return;
+    const message = UI.scoreError(el.value);
+    const box = card.querySelector('[data-score-error]');
+    if (box) {
+      box.textContent = message;
+      box.classList.toggle('hidden', !message);
     }
+    el.classList.toggle('is-invalid', Boolean(message));
+    const approve = card.querySelector('[data-decision="approved"]');
+    if (approve) approve.disabled = Boolean(message);
     return;
   }
   if (!el.matches('[data-filter]')) return;
