@@ -530,7 +530,7 @@ function shell({ content, role, active }) {
         <div class="sidebar__glow" aria-hidden="true"></div>
         <div class="brand brand--light">
           <span class="brand-mark">Д</span>
-          <span class="brand-word">ДЗИДО<span class="brand-sub">школа единоборств</span></span>
+          <span class="brand-word">ДЗЮДО<span class="brand-sub">школа единоборств</span></span>
         </div>
         <nav class="side-nav" aria-label="Разделы">${items.map((item) => navItem(item, active, 'side')).join('')}</nav>
         <button class="theme-toggle theme-toggle--side" type="button" data-action="theme-toggle" data-theme-toggle></button>
@@ -547,7 +547,7 @@ function shell({ content, role, active }) {
         <header class="topbar">
           <div class="brand">
             <span class="brand-mark brand-mark--sm">Д</span>
-            <span class="brand-word">ДЗИДО</span>
+            <span class="brand-word">ДЗЮДО</span>
           </div>
           <div class="row topbar__right">
             <span class="topbar-user">${esc(String(user.name).split(' ')[0])}</span>

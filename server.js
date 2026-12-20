@@ -1000,6 +1000,6 @@ app.use((err, req, res, next) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`\n  ДЗИДО · школа единоборств`);
+  console.log(`\n  ДЗЮДО · школа единоборств`);
   console.log(`  Прототип запущен: http://localhost:${PORT}\n`);
 });

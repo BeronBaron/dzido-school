@@ -149,7 +149,7 @@ function randomCode(prefix = 'DZIDO') {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_GIFTS = [
-  { emoji: '🧢', title: 'Стикер-пак ДЗИДО', description: 'Набор клубных стикеров на бутылку и тетрадь.', price: 10 },
+  { emoji: '🧢', title: 'Стикер-пак ДЗЮДО', description: 'Набор клубных стикеров на бутылку и тетрадь.', price: 10 },
   { emoji: '📸', title: 'Фото с командой', description: 'Общее фото и распечатка для личного дела.', price: 20 },
   { emoji: '🎵', title: 'Своя музыка на тренировке', description: 'Выбери плейлист на одно занятие команды.', price: 25 },
   { emoji: '🎟️', title: 'Освобождение от разминки', description: 'Можно один день пропустить занятие без потери серии.', price: 30 },
@@ -187,7 +187,7 @@ function seed() {
   try {
     const coachId = Number(insertUser.run(
       'teacher', 'Александр Носов', 'coach@dzido.ru', hashPassword('demo1234'),
-      'ДЗИДО · команда Носова', 'DZIDO-N7K2', null, now,
+      'ДЗЮДО · команда Носова', 'DZIDO-N7K2', null, now,
     ).lastInsertRowid);
 
     const students = [

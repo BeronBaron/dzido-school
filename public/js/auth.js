@@ -20,7 +20,7 @@ const Auth = {
           <div class="auth-hero__blob auth-hero__blob--2" aria-hidden="true"></div>
           <div class="brand brand--light">
             <span class="brand-mark">Д</span>
-            <span class="brand-word">ДЗИДО<span class="brand-sub">школа единоборств</span></span>
+            <span class="brand-word">ДЗЮДО<span class="brand-sub">школа единоборств</span></span>
           </div>
           <div class="auth-hero__body">
             <div class="eyebrow eyebrow--light">Прототип платформы · видео-нормативы</div>
@@ -114,7 +114,7 @@ const Auth = {
         ${teacher ? `
           <label class="field">
             <span>Название команды</span>
-            <input class="input" name="teamName" required minlength="2" maxlength="80" placeholder="Например, ДЗИДО · команда Носова">
+            <input class="input" name="teamName" required minlength="2" maxlength="80" placeholder="Например, ДЗЮДО · команда Носова">
           </label>
           <label class="field">
             <span>Код приглашения школы</span>
