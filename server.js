@@ -13,7 +13,7 @@ const {
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const UPLOAD_DIR = path.join(__dirname, 'uploads');
+const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 app.disable('x-powered-by');
