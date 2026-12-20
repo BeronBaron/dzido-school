@@ -36,6 +36,7 @@ const ICONS = {
   pullups: '<path d="M4 4h16"/><path d="M12 20V9"/><path d="m7 13 5-5 5 5"/>',
   squats: '<circle cx="12" cy="4.5" r="2"/><path d="M12 6.5v5"/><path d="m5 21 4.5-6.5 2.5 2.5 2.5-2.5L19 21"/>',
   run: '<circle cx="15.5" cy="4.2" r="2"/><path d="M8 21.5 11.5 15l3.5 2.5 3-6.5-4-2.5-3 3-3-1.5"/>',
+  dumbbell: '<path d="M6.5 6.5v11M17.5 6.5v11M3.5 9v6M20.5 9v6M6.5 12h11"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 10.5V17M12 7.5v.5"/>',
   gift: '<rect x="3.5" y="8" width="17" height="4" rx="1"/><path d="M5 12v7.5h14V12"/><path d="M12 8v11.5"/><path d="M12 8c-1.8 0-4-.9-4-2.6C8 4 10 4 12 8Zm0 0c1.8 0 4-.9 4-2.6C16 4 14 4 12 8Z"/>',
   trash: '<path d="M4 7h16"/><path d="M9 7V4.5h6V7"/><path d="M6.5 7 7.5 20.5h9L17.5 7"/><path d="M10 11v6M14 11v6"/>',
@@ -205,15 +206,42 @@ function avatar(name, extra = '') {
   return `<span class="avatar ${extra}" style="--avatar-bg:${palette[hash % palette.length]}">${esc(initials.toUpperCase() || '?')}</span>`;
 }
 
-function normFor(task, exercise) {
-  if (!task) return 0;
-  if (exercise === 'pullups') return task.pullups;
-  if (exercise === 'squats') return task.squats;
-  return task.run_km;
+function exerciseMeta(exercise, fallback = {}) {
+  if (EXERCISES[exercise]) return EXERCISES[exercise];
+  return {
+    label: fallback.label || 'Упражнение',
+    unit: fallback.unit || 'раз',
+    icon: fallback.icon || 'dumbbell',
+  };
 }
 
-function normText(value, exercise) {
-  return `${fmtNum(value)} ${EXERCISES[exercise].unit}`;
+function taskExercises(task, opts = {}) {
+  if (!task) return [];
+  let list;
+  if (Array.isArray(task.exercises) && task.exercises.length) {
+    list = task.exercises;
+  } else {
+    list = [
+      { key: 'pullups', label: 'Подтягивания', unit: 'раз', icon: 'pullups', norm: task.pullups || 0, builtin: true },
+      { key: 'squats', label: 'Приседания', unit: 'раз', icon: 'squats', norm: task.squats || 0, builtin: true },
+      { key: 'run', label: 'Бег', unit: 'км', icon: 'run', norm: task.run_km || 0, builtin: true },
+    ];
+  }
+  return opts.onlyPositive ? list.filter((ex) => Number(ex.norm) > 0) : list;
+}
+
+function normFor(task, exercise) {
+  if (!task) return 0;
+  if (exercise === 'pullups') return task.pullups || 0;
+  if (exercise === 'squats') return task.squats || 0;
+  if (exercise === 'run') return task.run_km || 0;
+  const found = (task.exercises || []).find((ex) => ex.key === exercise);
+  return found ? Number(found.norm) || 0 : 0;
+}
+
+function normText(value, exerciseOrUnit) {
+  const unit = EXERCISES[exerciseOrUnit] ? EXERCISES[exerciseOrUnit].unit : String(exerciseOrUnit || '');
+  return `${fmtNum(value)} ${unit}`.trim();
 }
 
 function statusChip(status, score) {
@@ -573,6 +601,8 @@ const UI = {
   fmtNum,
   plural,
   avatar,
+  exerciseMeta,
+  taskExercises,
   normFor,
   normText,
   statusChip,

@@ -27,13 +27,13 @@ const Auth = {
             <h1 class="display">ДИСЦИПЛИНА<br>КАЖДЫЙ<br>ДЕНЬ<span class="display-dot">.</span></h1>
             <p class="auth-hero__lead">Учитель даёт норму, ученик снимает выполнение, команда растёт в рейтинге.</p>
             <ul class="auth-features">
-              <li>${UI.icon('video')} <span>Видео-сдача подтягиваний, приседаний и бега</span></li>
+              <li>${UI.icon('video')} <span>Видео-сдача подтягиваний, приседаний, бега и своих упражнений учителя</span></li>
               <li>${UI.icon('star')} <span>Баллы за оценки учителя и серии дней</span></li>
               <li>${UI.icon('gift')} <span>Магазин подарков, которые можно купить за баллы</span></li>
             </ul>
           </div>
           <div class="auth-hero__footer">
-            <div class="hero-stat"><strong>3</strong><span>упражнения</span></div>
+            <div class="hero-stat"><strong>∞</strong><span>упражнений</span></div>
             <div class="hero-stat"><strong>1</strong><span>норма в день</span></div>
             <div class="hero-stat"><strong>∞</strong><span>дисциплины</span></div>
           </div>

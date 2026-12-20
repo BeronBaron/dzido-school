@@ -191,6 +191,16 @@ document.addEventListener('change', async (event) => {
 
 document.addEventListener('input', (event) => {
   const el = event.target;
+  if (el.matches('[name="score"]')) {
+    const card = el.closest('[data-review-id]');
+    if (card) {
+      const value = String(el.value);
+      card.querySelectorAll('.score-chip').forEach((chip) => {
+        chip.classList.toggle('is-active', chip.dataset.score === value);
+      });
+    }
+    return;
+  }
   if (!el.matches('[data-filter]')) return;
   const query = el.value.trim().toLowerCase();
   document.querySelectorAll('.team-row').forEach((row) => {

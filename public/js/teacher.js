@@ -14,6 +14,7 @@ const Teacher = {
     state.pendingCount = data.pendingCount;
     state.shopPending = data.shopPending;
     const task = data.todayTask;
+    const todayNorms = task ? UI.taskExercises(task, { onlyPositive: true }) : [];
     const activityBars = data.activity.map((a, i) => ({
       label: UI.shortWeekday(a.date),
       value: a.count,
@@ -45,11 +46,9 @@ const Teacher = {
               <button class="btn btn--soft btn--sm" data-nav="task">${icon(task ? 'edit' : 'plus')} ${task ? 'Изменить' : 'Выдать'}</button>
             </div>
             ${task ? `
-              <div class="norms">
-                ${this.normPill('pullups', task.pullups)}
-                ${this.normPill('squats', task.squats)}
-                ${this.normPill('run', task.run_km)}
-              </div>
+              ${todayNorms.length ? `<div class="norms">
+                ${todayNorms.map((ex) => this.normPill(ex)).join('')}
+              </div>` : '<p class="muted small">Нормы на сегодня не заданы.</p>'}
               ${task.note ? `<p class="note">${icon('info')} <span>${esc(task.note)}</span></p>` : ''}
             ` : UI.emptyState('Задание не выдано', 'Ученики увидят норму, как только вы её сохраните.', 'clipboard')}
           </section>
@@ -152,11 +151,11 @@ const Teacher = {
     </section>`;
   },
 
-  normPill(exercise, value) {
+  normPill(ex) {
     return `<span class="norm-pill">
-      <span class="norm-pill__icon">${icon(EXERCISES[exercise].icon)}</span>
-      <span class="norm-pill__text">${EXERCISES[exercise].label}</span>
-      <strong>${normText(value, exercise)}</strong>
+      <span class="norm-pill__icon">${icon(ex.icon || 'dumbbell')}</span>
+      <span class="norm-pill__text">${esc(ex.label)}</span>
+      <strong>${UI.normText(ex.norm, ex.unit)}</strong>
     </span>`;
   },
 
@@ -306,18 +305,26 @@ const Teacher = {
   },
 
   submissionRow(sub) {
-    const norm = normFor({ pullups: sub.pullups, squats: sub.squats, run_km: sub.run_km }, sub.exercise);
+    const fallback = UI.exerciseMeta(sub.exercise);
+    const meta = {
+      label: sub.exercise_label || fallback.label,
+      unit: sub.exercise_unit || fallback.unit,
+      icon: sub.exercise_icon || fallback.icon,
+    };
+    const norm = sub.exercise_norm != null
+      ? sub.exercise_norm
+      : normFor({ pullups: sub.pullups, squats: sub.squats, run_km: sub.run_km }, sub.exercise);
     return `<div class="sub-row">
-      <span class="exercise-icon exercise-icon--sm">${icon(EXERCISES[sub.exercise].icon)}</span>
+      <span class="exercise-icon exercise-icon--sm">${icon(meta.icon)}</span>
       <div class="grow">
         <div class="row wrap sub-row__head">
-          <strong>${EXERCISES[sub.exercise].label}</strong>
+          <strong>${esc(meta.label)}</strong>
           ${UI.statusChip(sub.status, sub.score)}
         </div>
         <div class="muted small">
           ${UI.fmtDate(sub.task_date, { year: true })} ·
-          результат ${sub.result_value != null ? normText(sub.result_value, sub.exercise) : 'не указан'}
-          ${norm ? ` · норма ${normText(norm, sub.exercise)}` : ''}
+          результат ${sub.result_value != null ? UI.normText(sub.result_value, meta.unit) : 'не указан'}
+          ${norm ? ` · норма ${UI.normText(norm, meta.unit)}` : ''}
         </div>
         ${sub.teacher_comment ? `<div class="sub-comment">${icon('info')} <span>${esc(sub.teacher_comment)}</span></div>` : ''}
       </div>
@@ -509,11 +516,16 @@ const Teacher = {
   async task() {
     const date = state.taskDate || localISODate();
     const [{ task }, { tasks }] = await Promise.all([API.teacherTask(date), API.teacherTasks()]);
+    const customRows = task
+      ? UI.taskExercises(task).filter((ex) => !ex.builtin).map((ex) => ({
+          id: ex.id, label: ex.label, norm: ex.norm, unit: ex.unit,
+        }))
+      : [];
     return `
       ${UI.pageHead({
         eyebrow: 'Кабинет учителя',
         title: 'Задание на день',
-        sub: 'Норма для команды на выбранную дату. Задания выдаются каждый день.',
+        sub: 'Норма для команды на выбранную дату. Базовые упражнения и свои — в одном задании.',
       })}
 
       <div class="grid-2 grid-2--wide">
@@ -543,6 +555,27 @@ const Teacher = {
                 <input class="input" type="number" name="runKm" min="0" max="99" step="0.1" value="${task ? task.run_km : ''}" placeholder="2">
               </label>
             </div>
+
+            <div class="custom-exercises">
+              <div class="row between wrap">
+                <span class="section-title">Свои упражнения</span>
+                <button class="btn btn--soft btn--sm" type="button" data-action="task-add-exercise">${icon('plus')} Добавить упражнение</button>
+              </div>
+              <div class="custom-list" data-custom-rows>
+                ${this.customExerciseRows(customRows)}
+              </div>
+              <p class="field-hint">Любое упражнение кроме базовых: отжимания, планка, прыжки на скакалке. Укажите название, норму и единицу измерения.</p>
+              <datalist id="unit-options">
+                <option value="раз"></option>
+                <option value="км"></option>
+                <option value="сек"></option>
+                <option value="мин"></option>
+                <option value="подходов"></option>
+                <option value="повторений"></option>
+                <option value="метров"></option>
+              </datalist>
+            </div>
+
             <label class="field">
               <span>Комментарий команде</span>
               <textarea class="input" name="note" rows="2" maxlength="300" placeholder="Что снимать, на что обратить внимание...">${task ? esc(task.note || '') : ''}</textarea>
@@ -562,26 +595,85 @@ const Teacher = {
             </div>
           </div>
           ${tasks.length
-            ? `<div class="task-history">${tasks.map((t) => `
-                <button class="task-history__row ${t.date === date ? 'is-active' : ''}" data-action="task-open" data-date="${t.date}">
-                  <span>
-                    <strong>${UI.fmtDate(t.date, { year: true })}</strong>
-                    <span class="muted tiny block">${t.submissions_count} ${UI.plural(t.submissions_count, ['сдача', 'сдачи', 'сдач'])}</span>
-                  </span>
-                  <span class="task-history__norms">
-                    ${t.pullups ? `<span>${t.pullups} подт.</span>` : ''}
-                    ${t.squats ? `<span>${t.squats} прис.</span>` : ''}
-                    ${t.run_km ? `<span>${fmtNum(t.run_km)} км</span>` : ''}
-                  </span>
-                </button>`).join('')}</div>`
+            ? `<div class="task-history">${tasks.map((t) => this.taskHistoryRow(t, date)).join('')}</div>`
             : UI.emptyState('История пуста', 'Сохранённые задания появятся здесь.', 'calendar')}
         </section>
       </div>`;
   },
 
+  customExerciseRows(rows) {
+    if (!rows || !rows.length) {
+      return '<p class="custom-empty muted small" data-custom-empty>Пока нет своих упражнений — только подтягивания, приседания и бег.</p>';
+    }
+    return rows.map((row) => this.customExerciseRow(row)).join('');
+  },
+
+  customExerciseRow(row = {}) {
+    return `<div class="custom-row" data-custom-row data-custom-id="${row.id || ''}">
+      <label class="field custom-row__name">
+        <span>Упражнение</span>
+        <input class="input" name="customName" required minlength="2" maxlength="60" value="${esc(row.label || '')}" placeholder="Например, Отжимания">
+      </label>
+      <label class="field">
+        <span>Норма</span>
+        <input class="input" type="number" name="customNorm" required min="0.1" max="9999" step="0.1" value="${row.norm != null ? esc(row.norm) : ''}" placeholder="30">
+      </label>
+      <label class="field">
+        <span>Единица</span>
+        <input class="input" name="customUnit" required maxlength="20" list="unit-options" value="${esc(row.unit || 'раз')}" placeholder="раз">
+      </label>
+      <button class="icon-btn icon-btn--danger custom-row__remove" type="button" data-action="task-remove-exercise" title="Убрать упражнение" aria-label="Убрать упражнение">${icon('trash')}</button>
+    </div>`;
+  },
+
+  taskHistoryRow(t, activeDate) {
+    const chips = UI.taskExercises(t, { onlyPositive: true }).map((ex) => {
+      if (ex.key === 'pullups') return `<span>${fmtNum(ex.norm)} подт.</span>`;
+      if (ex.key === 'squats') return `<span>${fmtNum(ex.norm)} прис.</span>`;
+      if (ex.key === 'run') return `<span>${fmtNum(ex.norm)} км</span>`;
+      return `<span>${esc(ex.label)} · ${fmtNum(ex.norm)} ${esc(ex.unit)}</span>`;
+    }).join('');
+    return `<button class="task-history__row ${t.date === activeDate ? 'is-active' : ''}" data-action="task-open" data-date="${t.date}">
+      <span>
+        <strong>${UI.fmtDate(t.date, { year: true })}</strong>
+        <span class="muted tiny block">${t.submissions_count} ${UI.plural(t.submissions_count, ['сдача', 'сдачи', 'сдач'])}</span>
+      </span>
+      <span class="task-history__norms">${chips || '<span>без норм</span>'}</span>
+    </button>`;
+  },
+
+  addCustomExercise(el) {
+    const form = el.closest('form');
+    const list = form?.querySelector('[data-custom-rows]');
+    if (!list) return undefined;
+    const empty = list.querySelector('[data-custom-empty]');
+    if (empty) empty.remove();
+    list.insertAdjacentHTML('beforeend', this.customExerciseRow());
+    const rows = list.querySelectorAll('[data-custom-row]');
+    const last = rows[rows.length - 1];
+    if (last) last.querySelector('[name="customName"]')?.focus();
+    return undefined;
+  },
+
+  removeCustomExercise(el) {
+    const row = el.closest('[data-custom-row]');
+    const list = row?.parentElement;
+    if (row) row.remove();
+    if (list && !list.querySelector('[data-custom-row]')) {
+      list.innerHTML = '<p class="custom-empty muted small" data-custom-empty>Пока нет своих упражнений — только подтягивания, приседания и бег.</p>';
+    }
+    return undefined;
+  },
+
   async saveTask(form) {
     const date = form.dataset.date;
     const fd = new FormData(form);
+    const customExercises = [...form.querySelectorAll('[data-custom-row]')].map((row) => ({
+      id: row.dataset.customId ? Number(row.dataset.customId) : undefined,
+      name: row.querySelector('[name="customName"]')?.value.trim() || '',
+      norm: row.querySelector('[name="customNorm"]')?.value || '',
+      unit: row.querySelector('[name="customUnit"]')?.value.trim() || 'раз',
+    })).filter((ex) => ex.name && Number(ex.norm) > 0);
     const btn = form.querySelector('button[type="submit"]');
     setBusy(btn, true);
     try {
@@ -591,6 +683,7 @@ const Teacher = {
         squats: fd.get('squats'),
         runKm: fd.get('runKm'),
         note: fd.get('note'),
+        customExercises,
       });
       toast('Задание сохранено', 'success');
       UI.celebrate({ count: 40 });
@@ -609,6 +702,11 @@ const Teacher = {
     form.querySelector('[name="squats"]').value = task.squats;
     form.querySelector('[name="runKm"]').value = task.run_km;
     form.querySelector('[name="note"]').value = task.note || '';
+    const customRows = UI.taskExercises(task).filter((ex) => !ex.builtin).map((ex) => ({
+      id: null, label: ex.label, norm: ex.norm, unit: ex.unit,
+    }));
+    const list = form.querySelector('[data-custom-rows]');
+    if (list) list.innerHTML = this.customExerciseRows(customRows);
     toast('Вчерашние нормы подставлены', 'success');
     return undefined;
   },
@@ -635,14 +733,22 @@ const Teacher = {
   },
 
   reviewCard(item) {
-    const norm = normFor({ pullups: item.pullups, squats: item.squats, run_km: item.run_km }, item.exercise);
+    const fallback = UI.exerciseMeta(item.exercise);
+    const meta = {
+      label: item.exercise_label || fallback.label,
+      unit: item.exercise_unit || fallback.unit,
+      icon: item.exercise_icon || fallback.icon,
+    };
+    const norm = item.exercise_norm != null
+      ? item.exercise_norm
+      : normFor({ pullups: item.pullups, squats: item.squats, run_km: item.run_km }, item.exercise);
     return `<article class="card review-card" data-review-id="${item.id}">
       <div class="review-head">
         <div class="row">
           ${avatar(item.student_name)}
           <div>
             <strong>${esc(item.student_name)}</strong>${item.team_name ? `<span class="muted small"> · ${esc(item.team_name)}</span>` : ''}
-            <div class="muted small">${EXERCISES[item.exercise].label} · норма ${normText(norm, item.exercise)} · ${UI.fmtDateTime(item.created_at)}</div>
+            <div class="muted small">${esc(meta.label)}${norm ? ` · норма ${UI.normText(norm, meta.unit)}` : ''} · ${UI.fmtDateTime(item.created_at)}</div>
           </div>
         </div>
         ${UI.statusChip('pending')}
@@ -651,15 +757,15 @@ const Teacher = {
         ? `<div class="video-box"><video controls preload="metadata" playsinline src="/api/submissions/${item.id}/video"></video></div>`
         : `<div class="video-stub">${icon('video')} <span>Видео не приложено (демо-сдача)</span></div>`}
       <div class="row wrap review-meta">
-        <span class="meta-pill">${icon('activity')} Результат: <strong>${item.result_value != null ? normText(item.result_value, item.exercise) : 'не указан'}</strong></span>
+        <span class="meta-pill">${icon(meta.icon)} Результат: <strong>${item.result_value != null ? UI.normText(item.result_value, meta.unit) : 'не указан'}</strong></span>
         ${item.student_comment ? `<span class="meta-pill meta-pill--quote">«${esc(item.student_comment)}»</span>` : ''}
       </div>
       <div class="review-form">
         <div class="field field--score">
-          <span>Оценка техники</span>
-          <input class="input" type="number" name="score" min="1" max="10" value="8" inputmode="numeric">
-          <div class="score-quick">
-            ${[6, 7, 8, 9, 10].map((n) => `<button type="button" class="score-chip ${n === 8 ? 'is-active' : ''}" data-action="set-score" data-score="${n}">${n}</button>`).join('')}
+          <span>Оценка техники (1–10)</span>
+          <input class="input" type="number" name="score" min="1" max="10" step="1" value="8" inputmode="numeric" aria-label="Оценка от 1 до 10">
+          <div class="score-quick" role="group" aria-label="Оценка от 1 до 10">
+            ${Array.from({ length: 10 }, (_, i) => i + 1).map((n) => `<button type="button" class="score-chip ${n === 8 ? 'is-active' : ''}" data-action="set-score" data-score="${n}">${n}</button>`).join('')}
           </div>
         </div>
         <label class="field grow">
@@ -680,19 +786,20 @@ const Teacher = {
     const decision = el.dataset.decision;
     const score = card?.querySelector('[name="score"]')?.value;
     const comment = card?.querySelector('[name="comment"]')?.value || '';
-    if (decision === 'approved' && (!score || Number(score) < 1 || Number(score) > 10)) {
+    const scoreNum = Number(score);
+    if (decision === 'approved' && (!Number.isInteger(scoreNum) || scoreNum < 1 || scoreNum > 10)) {
       return toast('Поставьте оценку от 1 до 10', 'error');
     }
     setBusy(el, true);
     try {
       await API.teacherReviewSubmit(id, {
         status: decision,
-        score: decision === 'approved' ? Number(score) : null,
+        score: decision === 'approved' ? scoreNum : null,
         comment,
       });
       if (decision === 'approved') {
         UI.celebrate({ count: 70 });
-        toast(`Сдача зачтена · ${score}/10`, 'success');
+        toast(`Сдача зачтена · ${scoreNum}/10`, 'success');
       } else {
         toast('Сдача отклонена', 'info');
       }
@@ -943,6 +1050,8 @@ const Teacher = {
         state.taskDate = null;
         return navigate('task');
       case 'task-copy-yesterday': return this.copyYesterday(el);
+      case 'task-add-exercise': return this.addCustomExercise(el);
+      case 'task-remove-exercise': return this.removeCustomExercise(el);
       case 'review-submit': return this.submitReview(el);
       case 'set-score': {
         const card = el.closest('[data-review-id]');

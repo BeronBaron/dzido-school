@@ -52,11 +52,26 @@ db.exec(`
     UNIQUE (teacher_id, date)
   );
 
+  CREATE TABLE IF NOT EXISTS task_exercises (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    unit TEXT NOT NULL DEFAULT 'раз',
+    norm REAL NOT NULL DEFAULT 0,
+    icon TEXT NOT NULL DEFAULT 'dumbbell',
+    sort INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS submissions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    exercise TEXT NOT NULL CHECK (exercise IN ('pullups', 'squats', 'run')),
+    exercise TEXT NOT NULL,
+    exercise_name TEXT,
+    exercise_unit TEXT,
+    exercise_icon TEXT,
+    exercise_norm REAL,
     video_path TEXT,
     result_value REAL,
     student_comment TEXT,
@@ -93,11 +108,67 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_submissions_student ON submissions(student_id);
   CREATE INDEX IF NOT EXISTS idx_submissions_task ON submissions(task_id);
+  CREATE INDEX IF NOT EXISTS idx_task_exercises_task ON task_exercises(task_id);
   CREATE INDEX IF NOT EXISTS idx_users_teacher ON users(teacher_id);
   CREATE INDEX IF NOT EXISTS idx_teams_teacher ON teams(teacher_id);
   CREATE INDEX IF NOT EXISTS idx_shop_items_teacher ON shop_items(teacher_id);
   CREATE INDEX IF NOT EXISTS idx_purchases_student ON purchases(student_id);
 `);
+
+// Старые базы хранили упражнение в submissions.exercise с жёстким CHECK
+// только на три базовых упражнения. Пересобираем таблицу, чтобы принимать
+// собственные упражнения учителя (ключи вида custom:<id>), и добавляем
+// снимок названия/единицы/нормы упражнения на момент сдачи.
+(function migrateSubmissionsSchema() {
+  const cols = db.prepare('PRAGMA table_info(submissions)').all().map((c) => c.name);
+  const tableRow = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'submissions'").get();
+  const hasExerciseCheck = /CHECK\s*\(\s*exercise\s+IN/i.test(tableRow ? tableRow.sql : '');
+  if (cols.includes('exercise_name') && !hasExerciseCheck) return;
+
+  db.exec('PRAGMA foreign_keys = OFF');
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    db.exec(`
+      CREATE TABLE submissions_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        exercise TEXT NOT NULL,
+        exercise_name TEXT,
+        exercise_unit TEXT,
+        exercise_icon TEXT,
+        exercise_norm REAL,
+        video_path TEXT,
+        result_value REAL,
+        student_comment TEXT,
+        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+        score INTEGER,
+        teacher_comment TEXT,
+        created_at TEXT NOT NULL,
+        reviewed_at TEXT
+      );
+    `);
+    const targetCols = [
+      'id', 'student_id', 'task_id', 'exercise',
+      'exercise_name', 'exercise_unit', 'exercise_icon', 'exercise_norm',
+      'video_path', 'result_value', 'student_comment', 'status', 'score',
+      'teacher_comment', 'created_at', 'reviewed_at',
+    ];
+    const shared = targetCols.filter((c) => cols.includes(c));
+    const columnList = shared.map((c) => `"${c}"`).join(', ');
+    db.exec(`INSERT INTO submissions_new (${columnList}) SELECT ${columnList} FROM submissions`);
+    db.exec('DROP TABLE submissions');
+    db.exec('ALTER TABLE submissions_new RENAME TO submissions');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_submissions_student ON submissions(student_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_submissions_task ON submissions(task_id)');
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch (rollbackErr) { /* ignore */ }
+    throw err;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+})();
 
 const TEACHER_INVITE_CODE = process.env.TEACHER_INVITE_CODE || 'DZIDO-2026';
 
@@ -178,9 +249,13 @@ function seed() {
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
   const insertSubmission = db.prepare(`
-    INSERT INTO submissions (student_id, task_id, exercise, video_path, result_value, student_comment,
-      status, score, teacher_comment, created_at, reviewed_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO submissions (student_id, task_id, exercise, exercise_name, exercise_unit, exercise_icon, exercise_norm,
+      video_path, result_value, student_comment, status, score, teacher_comment, created_at, reviewed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const insertTaskExercise = db.prepare(`
+    INSERT INTO task_exercises (task_id, name, unit, norm, icon, sort, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
 
   db.exec('BEGIN');
@@ -210,8 +285,20 @@ function seed() {
         ? 'Снимайте полностью корпус в кадре. Бег — с видимым маршрутом или трекером.'
         : 'Плановая тренировка команды';
       const taskId = Number(insertTask.run(coachId, date, pullups, squats, runKm, note, `${date}T08:00:00`).lastInsertRowid);
-      taskByDate.set(date, { id: taskId, runKm });
+      taskByDate.set(date, { id: taskId, pullups, squats, runKm });
     }
+
+    const todayTask = taskByDate.get(today);
+    const todayCustomId = Number(insertTaskExercise.run(
+      todayTask.id, 'Отжимания', 'раз', 30, 'dumbbell', 0, `${today}T08:00:00`,
+    ).lastInsertRowid);
+
+    const metaFor = (task, exercise) => {
+      if (exercise === 'pullups') return { label: 'Подтягивания', unit: 'раз', icon: 'pullups', norm: task.pullups };
+      if (exercise === 'squats') return { label: 'Приседания', unit: 'раз', icon: 'squats', norm: task.squats };
+      if (exercise === 'run') return { label: 'Бег', unit: 'км', icon: 'run', norm: task.runKm };
+      return { label: 'Отжимания', unit: 'раз', icon: 'dumbbell', norm: 30 };
+    };
 
     const exercises = ['pullups', 'squats', 'run'];
     students.forEach((studentId, si) => {
@@ -223,13 +310,15 @@ function seed() {
         const count = pattern === 0 ? 0 : pattern === 1 ? 1 : 2;
         for (let k = 0; k < count; k += 1) {
           const exercise = exercises[(si + offset + k) % 3];
+          const meta = metaFor(task, exercise);
           const approved = (si + offset + k) % 9 !== 0;
           const score = approved ? 5 + ((si * 3 + offset + k * 2) % 6) : null;
           const resultValue = exercise === 'run'
             ? task.runKm + (k === 0 ? 0 : 0.5)
             : exercise === 'pullups' ? 10 + ((si + offset) % 6) : 35 + ((si + offset) % 25);
           insertSubmission.run(
-            studentId, task.id, exercise, null, resultValue, null,
+            studentId, task.id, exercise, meta.label, meta.unit, meta.icon, meta.norm,
+            null, resultValue, null,
             approved ? 'approved' : 'rejected', score,
             approved
               ? (score >= 9 ? 'Отличная техника, зачтено!' : 'Зачтено, следи за амплитудой.')
@@ -240,18 +329,25 @@ function seed() {
       }
     });
 
-    // Две демо-сдачи «на проверке» на сегодня (без видеофайла) и одно отклонение.
-    const todayTask = taskByDate.get(today);
+    // Демо-сдачи «на проверке» на сегодня (без видеофайла) и одно отклонение.
     insertSubmission.run(
-      students[0], todayTask.id, 'pullups', null, 14, 'Сделал 14 из 15, последний не дотянул.',
+      students[0], todayTask.id, 'pullups', 'Подтягивания', 'раз', 'pullups', todayTask.pullups,
+      null, 14, 'Сделал 14 из 15, последний не дотянул.',
       'pending', null, null, `${today}T09:10:00`, null,
     );
     insertSubmission.run(
-      students[1], todayTask.id, 'squats', null, 50, null,
+      students[1], todayTask.id, 'squats', 'Приседания', 'раз', 'squats', todayTask.squats,
+      null, 50, null,
       'pending', null, null, `${today}T10:05:00`, null,
     );
     insertSubmission.run(
-      students[3], todayTask.id, 'run', null, 1.2, 'Пробежала 1,2 км, дальше не смогла.',
+      students[2], todayTask.id, `custom:${todayCustomId}`, 'Отжимания', 'раз', 'dumbbell', 30,
+      null, 28, 'Сделал 28 из 30, последние два дались тяжело.',
+      'pending', null, null, `${today}T10:40:00`, null,
+    );
+    insertSubmission.run(
+      students[3], todayTask.id, 'run', 'Бег', 'км', 'run', todayTask.runKm,
+      null, 1.2, 'Пробежала 1,2 км, дальше не смогла.',
       'rejected', null, 'Нужна дистанция не меньше 2 км. Попробуй ещё раз.', `${today}T08:30:00`, `${today}T09:00:00`,
     );
 

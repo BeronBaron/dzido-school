@@ -262,11 +262,103 @@ function getTeamStats(teacherId, teamId = null) {
     .map((s, i) => ({ ...s, rank: i + 1 }));
 }
 
+const BUILTIN_EXERCISES = {
+  pullups: { label: 'Подтягивания', unit: 'раз', icon: 'pullups' },
+  squats: { label: 'Приседания', unit: 'раз', icon: 'squats' },
+  run: { label: 'Бег', unit: 'км', icon: 'run' },
+};
+
+const MAX_CUSTOM_EXERCISES = 12;
+
+function getTaskExercises(task) {
+  if (!task) return [];
+  const list = [
+    { key: 'pullups', label: 'Подтягивания', unit: 'раз', icon: 'pullups', norm: task.pullups || 0, builtin: true },
+    { key: 'squats', label: 'Приседания', unit: 'раз', icon: 'squats', norm: task.squats || 0, builtin: true },
+    { key: 'run', label: 'Бег', unit: 'км', icon: 'run', norm: task.run_km || 0, builtin: true },
+  ];
+  if (!task.id) return list;
+  const custom = db.prepare('SELECT * FROM task_exercises WHERE task_id = ? ORDER BY sort, id').all(task.id);
+  for (const row of custom) {
+    list.push({
+      key: `custom:${row.id}`,
+      id: row.id,
+      label: row.name,
+      unit: row.unit || 'раз',
+      icon: row.icon || 'dumbbell',
+      norm: row.norm,
+      builtin: false,
+    });
+  }
+  return list;
+}
+
+function withExercises(task) {
+  if (!task) return null;
+  return { ...task, exercises: getTaskExercises(task) };
+}
+
 function exerciseNorm(task, exercise) {
   if (!task) return 0;
-  if (exercise === 'pullups') return task.pullups;
-  if (exercise === 'squats') return task.squats;
-  return task.run_km;
+  if (exercise === 'pullups') return task.pullups || 0;
+  if (exercise === 'squats') return task.squats || 0;
+  if (exercise === 'run') return task.run_km || 0;
+  const match = /^custom:(\d+)$/.exec(String(exercise || ''));
+  if (!match || !task.id) return 0;
+  const row = db.prepare('SELECT norm FROM task_exercises WHERE id = ? AND task_id = ?').get(Number(match[1]), task.id);
+  return row ? row.norm : 0;
+}
+
+function guessExerciseIcon(name, unit) {
+  const text = `${name} ${unit}`.toLowerCase();
+  if (/бег|кросс|пробеж|км/.test(text)) return 'run';
+  if (/подтяг|турник/.test(text)) return 'pullups';
+  if (/присед/.test(text)) return 'squats';
+  if (/планк|секунд|удерж|сек\b|минут|мин\b/.test(text)) return 'clock';
+  if (/растяж|шпагат|наклон|йог/.test(text)) return 'activity';
+  return 'dumbbell';
+}
+
+function readCustomExercises(input) {
+  if (input === undefined) return { list: null };
+  if (!Array.isArray(input)) return { error: 'Некорректный список упражнений' };
+  if (input.length > MAX_CUSTOM_EXERCISES) {
+    return { error: `Своих упражнений может быть не больше ${MAX_CUSTOM_EXERCISES}` };
+  }
+  const list = [];
+  for (const raw of input) {
+    if (!raw || typeof raw !== 'object') continue;
+    const name = cleanText(raw.name, 60);
+    const unit = cleanText(raw.unit, 20) || 'раз';
+    const rawNorm = toNumber(raw.norm);
+    const norm = Math.max(0, Math.min(9999, Math.round(rawNorm * 10) / 10));
+    if (name.length < 2) return { error: 'Название упражнения — минимум 2 символа' };
+    if (!Number.isFinite(rawNorm) || norm <= 0) return { error: `Укажите норму для упражнения «${name}»` };
+    const rawId = Number(raw.id);
+    const id = Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+    const icon = cleanText(raw.icon, 20) || guessExerciseIcon(name, unit);
+    list.push({ id, name, unit, norm, icon });
+  }
+  return { list };
+}
+
+function submissionExerciseMeta(row, task = null) {
+  const builtin = BUILTIN_EXERCISES[row.exercise];
+  if (builtin) {
+    const norm = row.exercise_norm != null ? row.exercise_norm : exerciseNorm(task, row.exercise);
+    return {
+      exercise_label: builtin.label,
+      exercise_unit: builtin.unit,
+      exercise_icon: builtin.icon,
+      exercise_norm: norm,
+    };
+  }
+  return {
+    exercise_label: row.exercise_name || 'Упражнение',
+    exercise_unit: row.exercise_unit || 'раз',
+    exercise_icon: row.exercise_icon || 'dumbbell',
+    exercise_norm: row.exercise_norm != null ? row.exercise_norm : exerciseNorm(task, row.exercise),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -444,7 +536,7 @@ app.get('/api/teacher/overview', requireAuth, requireTeacher, (req, res) => {
     shopPending,
     activeToday,
     avgScore: avgRow.avg ? round1(avgRow.avg) : 0,
-    todayTask: task || null,
+    todayTask: task ? withExercises(task) : null,
     top: stats.slice(0, 3),
     activity,
     recentPurchases: db.prepare(`
@@ -495,15 +587,21 @@ app.get('/api/teacher/students/:id', requireAuth, requireTeacher, (req, res) => 
 
   const stats = getTeamStats(req.user.id).find((s) => s.id === id) || null;
   const submissions = db.prepare(`
-    SELECT s.id, s.exercise, s.status, s.score, s.teacher_comment, s.student_comment,
+    SELECT s.id, s.exercise, s.exercise_name, s.exercise_unit, s.exercise_icon, s.exercise_norm,
+           s.status, s.score, s.teacher_comment, s.student_comment,
            s.result_value, s.created_at, s.video_path,
            t.date AS task_date, t.pullups, t.squats, t.run_km
     FROM submissions s JOIN tasks t ON t.id = s.task_id
     WHERE s.student_id = ?
     ORDER BY s.created_at DESC LIMIT 40
-  `).all(id).map(({ video_path: videoPath, ...rest }) => ({
-    ...rest, hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
-  }));
+  `).all(id).map((row) => {
+    const { video_path: videoPath, ...rest } = row;
+    return {
+      ...rest,
+      ...submissionExerciseMeta(row, { pullups: row.pullups, squats: row.squats, run_km: row.run_km }),
+      hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
+    };
+  });
 
   return res.json({ student, stats, submissions });
 });
@@ -511,7 +609,7 @@ app.get('/api/teacher/students/:id', requireAuth, requireTeacher, (req, res) => 
 app.get('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(req.query.date) ? req.query.date : localDateISO();
   const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.id, date);
-  res.json({ task: task || null, date });
+  res.json({ task: withExercises(task), date });
 });
 
 app.put('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
@@ -523,19 +621,57 @@ app.put('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
   const squats = Math.max(0, Math.min(999, Math.round(toNumber(req.body.squats))));
   const runKm = Math.max(0, Math.min(99, round1(toNumber(req.body.runKm))));
   const note = cleanText(req.body.note, 300);
+  const parsedCustom = readCustomExercises(req.body.customExercises);
+  if (parsedCustom.error) return res.status(400).json({ error: parsedCustom.error });
 
-  db.prepare(`
-    INSERT INTO tasks (teacher_id, date, pullups, squats, run_km, note, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(teacher_id, date) DO UPDATE SET
-      pullups = excluded.pullups,
-      squats = excluded.squats,
-      run_km = excluded.run_km,
-      note = excluded.note
-  `).run(req.user.id, date, pullups, squats, runKm, note || null, localDateTime());
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`
+      INSERT INTO tasks (teacher_id, date, pullups, squats, run_km, note, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(teacher_id, date) DO UPDATE SET
+        pullups = excluded.pullups,
+        squats = excluded.squats,
+        run_km = excluded.run_km,
+        note = excluded.note
+    `).run(req.user.id, date, pullups, squats, runKm, note || null, localDateTime());
+
+    const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.id, date);
+
+    if (parsedCustom.list) {
+      const existingRows = db.prepare('SELECT id FROM task_exercises WHERE task_id = ?').all(task.id);
+      const existingIds = new Set(existingRows.map((row) => row.id));
+      const keepIds = new Set();
+      const updateRow = db.prepare(`
+        UPDATE task_exercises SET name = ?, unit = ?, norm = ?, icon = ?, sort = ?
+        WHERE id = ? AND task_id = ?
+      `);
+      const insertRow = db.prepare(`
+        INSERT INTO task_exercises (task_id, name, unit, norm, icon, sort, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `);
+      parsedCustom.list.forEach((ex, index) => {
+        if (ex.id && existingIds.has(ex.id)) {
+          updateRow.run(ex.name, ex.unit, ex.norm, ex.icon, index, ex.id, task.id);
+          keepIds.add(ex.id);
+        } else {
+          const result = insertRow.run(task.id, ex.name, ex.unit, ex.norm, ex.icon, index, localDateTime());
+          keepIds.add(Number(result.lastInsertRowid));
+        }
+      });
+      const deleteRow = db.prepare('DELETE FROM task_exercises WHERE id = ? AND task_id = ?');
+      for (const existingId of existingIds) {
+        if (!keepIds.has(existingId)) deleteRow.run(existingId, task.id);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch (rollbackErr) { /* ignore */ }
+    throw err;
+  }
 
   const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.id, date);
-  res.json({ task });
+  res.json({ task: withExercises(task) });
 });
 
 app.get('/api/teacher/tasks', requireAuth, requireTeacher, (req, res) => {
@@ -543,13 +679,17 @@ app.get('/api/teacher/tasks', requireAuth, requireTeacher, (req, res) => {
     SELECT t.*, (SELECT COUNT(*) FROM submissions s WHERE s.task_id = t.id) AS submissions_count
     FROM tasks t WHERE t.teacher_id = ?
     ORDER BY t.date DESC LIMIT 30
-  `).all(req.user.id);
+  `).all(req.user.id).map((task) => ({
+    ...task,
+    exercises: getTaskExercises(task),
+  }));
   res.json({ tasks });
 });
 
 app.get('/api/teacher/review', requireAuth, requireTeacher, (req, res) => {
   const items = db.prepare(`
-    SELECT s.id, s.exercise, s.result_value, s.student_comment, s.created_at, s.video_path,
+    SELECT s.id, s.exercise, s.exercise_name, s.exercise_unit, s.exercise_icon, s.exercise_norm,
+           s.result_value, s.student_comment, s.created_at, s.video_path,
            u.id AS student_id, u.name AS student_name, tm.name AS team_name,
            t.date AS task_date, t.pullups, t.squats, t.run_km
     FROM submissions s
@@ -558,10 +698,14 @@ app.get('/api/teacher/review', requireAuth, requireTeacher, (req, res) => {
     JOIN tasks t ON t.id = s.task_id
     WHERE u.teacher_id = ? AND s.status = 'pending'
     ORDER BY s.created_at ASC
-  `).all(req.user.id).map(({ video_path: videoPath, ...rest }) => ({
-    ...rest,
-    hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
-  }));
+  `).all(req.user.id).map((row) => {
+    const { video_path: videoPath, ...rest } = row;
+    return {
+      ...rest,
+      ...submissionExerciseMeta(row, { pullups: row.pullups, squats: row.squats, run_km: row.run_km }),
+      hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
+    };
+  });
   res.json({ items });
 });
 
@@ -577,9 +721,13 @@ app.post('/api/teacher/review/:id', requireAuth, requireTeacher, (req, res) => {
   const status = req.body.status === 'approved' ? 'approved' : req.body.status === 'rejected' ? 'rejected' : null;
   if (!status) return res.status(400).json({ error: 'Укажите решение: зачесть или отклонить' });
 
-  const score = status === 'approved' ? Math.round(toNumber(req.body.score)) : null;
-  if (status === 'approved' && (!Number.isFinite(score) || score < 1 || score > 10)) {
-    return res.status(400).json({ error: 'Поставьте оценку от 1 до 10' });
+  let score = null;
+  if (status === 'approved') {
+    const rawScore = toNumber(req.body.score, NaN);
+    if (!Number.isFinite(rawScore) || rawScore < 1 || rawScore > 10) {
+      return res.status(400).json({ error: 'Поставьте оценку от 1 до 10' });
+    }
+    score = Math.round(rawScore);
   }
   const comment = cleanText(req.body.comment, 500);
 
@@ -826,7 +974,8 @@ app.get('/api/student/today', requireAuth, requireStudent, (req, res) => {
   const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.teacher_id, today);
   const submissions = task
     ? db.prepare(`
-        SELECT id, exercise, result_value, student_comment, status, score, teacher_comment, created_at, video_path
+        SELECT id, exercise, exercise_name, exercise_unit, exercise_icon, exercise_norm,
+               result_value, student_comment, status, score, teacher_comment, created_at, video_path
         FROM submissions WHERE student_id = ? AND task_id = ?
         ORDER BY created_at DESC
       `).all(req.user.id, task.id)
@@ -835,8 +984,15 @@ app.get('/api/student/today', requireAuth, requireStudent, (req, res) => {
 
   res.json({
     date: today,
-    task: task || null,
-    submissions: submissions.map(({ video_path: videoPath, ...rest }) => ({ ...rest, hasVideo: Boolean(videoPath) })),
+    task: task ? withExercises(task) : null,
+    submissions: submissions.map((row) => {
+      const { video_path: videoPath, ...rest } = row;
+      return {
+        ...rest,
+        ...submissionExerciseMeta(row, task),
+        hasVideo: Boolean(videoPath),
+      };
+    }),
     stats: me
       ? { points: me.points, spent: me.spent, balance: me.balance, streak: me.streak, rank: me.rank }
       : { points: 0, spent: 0, balance: 0, streak: 0, rank: null },
@@ -849,13 +1005,14 @@ app.post('/api/student/submissions', requireAuth, requireStudent, handleUpload, 
     return res.status(status).json({ error: message });
   };
 
-  const exercise = String(req.body.exercise || '');
-  if (!['pullups', 'squats', 'run'].includes(exercise)) return cleanup(400, 'Неизвестное упражнение');
-
   const today = localDateISO();
   const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.teacher_id, today);
   if (!task) return cleanup(400, 'На сегодня задание ещё не выдано');
-  if (exerciseNorm(task, exercise) <= 0) return cleanup(400, 'Это упражнение не входит в задание на сегодня');
+
+  const exercise = String(req.body.exercise || '');
+  const exerciseMeta = getTaskExercises(task).find((ex) => ex.key === exercise);
+  if (!exerciseMeta) return cleanup(400, 'Неизвестное упражнение');
+  if (!(exerciseMeta.norm > 0)) return cleanup(400, 'Это упражнение не входит в задание на сегодня');
   if (!req.file) return cleanup(400, 'Прикрепите видео с выполнением');
 
   const existing = db.prepare(`
@@ -870,9 +1027,13 @@ app.post('/api/student/submissions', requireAuth, requireStudent, handleUpload, 
   const comment = cleanText(req.body.comment, 500);
 
   const result = db.prepare(`
-    INSERT INTO submissions (student_id, task_id, exercise, video_path, result_value, student_comment, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
-  `).run(req.user.id, task.id, exercise, req.file.filename, resultValue, comment || null, localDateTime());
+    INSERT INTO submissions (student_id, task_id, exercise, exercise_name, exercise_unit, exercise_icon, exercise_norm,
+      video_path, result_value, student_comment, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+  `).run(
+    req.user.id, task.id, exercise, exerciseMeta.label, exerciseMeta.unit, exerciseMeta.icon, exerciseMeta.norm,
+    req.file.filename, resultValue, comment || null, localDateTime(),
+  );
 
   return res.status(201).json({ id: Number(result.lastInsertRowid), ok: true });
 });
@@ -891,15 +1052,21 @@ app.get('/api/student/ranking', requireAuth, requireStudent, (req, res) => {
 
 app.get('/api/student/history', requireAuth, requireStudent, (req, res) => {
   const items = db.prepare(`
-    SELECT s.id, s.exercise, s.status, s.score, s.teacher_comment, s.student_comment,
+    SELECT s.id, s.exercise, s.exercise_name, s.exercise_unit, s.exercise_icon, s.exercise_norm,
+           s.status, s.score, s.teacher_comment, s.student_comment,
            s.result_value, s.created_at, s.video_path,
            t.date AS task_date, t.pullups, t.squats, t.run_km
     FROM submissions s JOIN tasks t ON t.id = s.task_id
     WHERE s.student_id = ?
     ORDER BY s.created_at DESC LIMIT 100
-  `).all(req.user.id).map(({ video_path: videoPath, ...rest }) => ({
-    ...rest, hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
-  }));
+  `).all(req.user.id).map((row) => {
+    const { video_path: videoPath, ...rest } = row;
+    return {
+      ...rest,
+      ...submissionExerciseMeta(row, { pullups: row.pullups, squats: row.squats, run_km: row.run_km }),
+      hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
+    };
+  });
   res.json({ items });
 });
 

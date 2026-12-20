@@ -12,12 +12,12 @@ const Student = {
     const data = await API.studentToday();
     this._today = data;
     const task = data.task;
-    const exercises = task ? ['pullups', 'squats', 'run'].filter((ex) => normFor(task, ex) > 0) : [];
+    const exercises = task ? UI.taskExercises(task, { onlyPositive: true }) : [];
     const latest = {};
     for (const sub of data.submissions) {
       if (!latest[sub.exercise]) latest[sub.exercise] = sub;
     }
-    const approved = exercises.filter((ex) => latest[ex] && latest[ex].status === 'approved').length;
+    const approved = exercises.filter((ex) => latest[ex.key] && latest[ex.key].status === 'approved').length;
     const progress = exercises.length ? Math.round((approved / exercises.length) * 100) : 0;
     const firstName = String(state.user.name).split(' ')[0];
     const s = data.stats;
@@ -52,7 +52,7 @@ const Student = {
               ${UI.ring(progress, { label: progress >= 100 ? 'норма' : 'выполнено' })}
             </div>
             <div class="exercise-list">
-              ${exercises.map((ex) => this.exerciseItem(ex, task, latest[ex])).join('')}
+              ${exercises.map((ex) => this.exerciseItem(ex, task, latest[ex.key])).join('')}
             </div>
           </div>
           ${task.note ? `<p class="note">${icon('info')} <span>${esc(task.note)}</span></p>` : ''}
@@ -82,26 +82,32 @@ const Student = {
       </div>`;
   },
 
-  exerciseItem(exercise, task, sub) {
-    const meta = EXERCISES[exercise];
+  exerciseItem(ex, task, sub) {
+    const meta = {
+      key: ex.key,
+      label: ex.label || 'Упражнение',
+      unit: ex.unit || 'раз',
+      icon: ex.icon || 'dumbbell',
+      norm: ex.norm != null ? ex.norm : normFor(task, ex.key),
+    };
     let action;
     if (!sub) {
-      action = `<button class="btn btn--accent btn--sm" data-action="upload" data-exercise="${exercise}">${icon('camera')} Сдать видео</button>`;
+      action = `<button class="btn btn--accent btn--sm" data-action="upload" data-exercise="${esc(meta.key)}">${icon('camera')} Сдать видео</button>`;
     } else if (sub.status === 'pending') {
       action = UI.statusChip('pending');
     } else if (sub.status === 'approved') {
       action = UI.statusChip('approved', sub.score);
     } else {
-      action = `<button class="btn btn--soft btn--sm" data-action="upload" data-exercise="${exercise}">${icon('refresh')} Повторить</button>`;
+      action = `<button class="btn btn--soft btn--sm" data-action="upload" data-exercise="${esc(meta.key)}">${icon('refresh')} Повторить</button>`;
     }
 
     return `<div class="exercise-item ${sub ? `exercise-item--${sub.status}` : ''}">
       <span class="exercise-icon">${icon(meta.icon)}</span>
       <div class="grow">
-        <strong>${meta.label}</strong>
+        <strong>${esc(meta.label)}</strong>
         <div class="muted small">
-          Норма: ${normText(normFor(task, exercise), exercise)}
-          ${sub && sub.result_value != null ? ` · твой результат: ${normText(sub.result_value, exercise)}` : ''}
+          Норма: ${UI.normText(meta.norm, meta.unit)}
+          ${sub && sub.result_value != null ? ` · твой результат: ${UI.normText(sub.result_value, meta.unit)}` : ''}
         </div>
         ${sub && sub.status === 'rejected' && sub.teacher_comment
           ? `<div class="exercise-comment">${icon('alert')} <span>${esc(sub.teacher_comment)}</span></div>` : ''}
@@ -113,18 +119,24 @@ const Student = {
   openUpload(exercise) {
     const data = this._today;
     if (!data || !data.task) return toast('Сначала дождитесь задания от учителя', 'error');
-    const meta = EXERCISES[exercise];
-    const norm = normFor(data.task, exercise);
+    const ex = UI.taskExercises(data.task, { onlyPositive: true }).find((item) => item.key === exercise);
+    if (!ex) return toast('Это упражнение не входит в задание на сегодня', 'error');
+    const meta = {
+      label: ex.label || 'Упражнение',
+      unit: ex.unit || 'раз',
+      icon: ex.icon || 'dumbbell',
+      norm: ex.norm,
+    };
     UI.openModal(`
       <div class="modal-head">
         <div>
           <div class="eyebrow">Сдача видео</div>
-          <h2>${meta.label}</h2>
+          <h2>${esc(meta.label)}</h2>
         </div>
         <button class="icon-btn" data-action="modal-close-btn" aria-label="Закрыть">${icon('x')}</button>
       </div>
-      <div class="norm-banner">${icon(meta.icon)} <span>Норма учителя: <strong>${normText(norm, exercise)}</strong></span></div>
-      <form class="stack" data-form="upload" data-exercise="${exercise}">
+      <div class="norm-banner">${icon(meta.icon)} <span>Норма учителя: <strong>${UI.normText(meta.norm, meta.unit)}</strong></span></div>
+      <form class="stack" data-form="upload" data-exercise="${esc(exercise)}">
         <label class="upload-drop">
           <span class="upload-drop__icon">${icon('upload')}</span>
           <strong>Выбрать видео</strong>
@@ -133,8 +145,8 @@ const Student = {
         </label>
         <div id="upload-preview" class="upload-preview hidden"></div>
         <label class="field">
-          <span>Ваш результат (${meta.unit})</span>
-          <input class="input" type="number" name="resultValue" min="0" step="0.1" placeholder="${exercise === 'run' ? 'Например, 2' : 'Например, 15'}">
+          <span>Ваш результат (${esc(meta.unit)})</span>
+          <input class="input" type="number" name="resultValue" min="0" step="0.1" placeholder="Например, ${fmtNum(meta.norm)}">
         </label>
         <label class="field">
           <span>Комментарий учителю (необязательно)</span>
@@ -380,17 +392,25 @@ const Student = {
   },
 
   historyItem(item) {
-    const norm = normFor({ pullups: item.pullups, squats: item.squats, run_km: item.run_km }, item.exercise);
+    const fallback = UI.exerciseMeta(item.exercise);
+    const meta = {
+      label: item.exercise_label || fallback.label,
+      unit: item.exercise_unit || fallback.unit,
+      icon: item.exercise_icon || fallback.icon,
+    };
+    const norm = item.exercise_norm != null
+      ? item.exercise_norm
+      : normFor({ pullups: item.pullups, squats: item.squats, run_km: item.run_km }, item.exercise);
     return `<div class="card sub-row">
-      <span class="exercise-icon exercise-icon--sm">${icon(EXERCISES[item.exercise].icon)}</span>
+      <span class="exercise-icon exercise-icon--sm">${icon(meta.icon)}</span>
       <div class="grow">
         <div class="row wrap sub-row__head">
-          <strong>${EXERCISES[item.exercise].label}</strong>
+          <strong>${esc(meta.label)}</strong>
           ${UI.statusChip(item.status, item.score)}
         </div>
         <div class="muted small">
-          Результат: ${item.result_value != null ? normText(item.result_value, item.exercise) : 'не указан'}
-          ${norm ? ` · норма ${normText(norm, item.exercise)}` : ''}
+          Результат: ${item.result_value != null ? UI.normText(item.result_value, meta.unit) : 'не указан'}
+          ${norm ? ` · норма ${UI.normText(norm, meta.unit)}` : ''}
           · ${UI.fmtTime(item.created_at)}
         </div>
         ${item.teacher_comment ? `<div class="sub-comment">${icon('info')} <span>${esc(item.teacher_comment)}</span></div>` : ''}
