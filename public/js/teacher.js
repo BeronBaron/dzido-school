@@ -273,6 +273,11 @@ const Teacher = {
             <div>
               <h2>${esc(data.student.name)}</h2>
               <p class="muted small">${esc(data.student.email)}${data.student.team_name ? ` · команда «${esc(data.student.team_name)}»` : ''}</p>
+              ${data.student.height_cm || data.student.weight_kg ? `
+                <div class="row wrap review-meta">
+                  ${data.student.height_cm ? `<span class="meta-pill">Рост: <strong>${fmtNum(data.student.height_cm)} см</strong></span>` : ''}
+                  ${data.student.weight_kg ? `<span class="meta-pill">Вес: <strong>${fmtNum(data.student.weight_kg)} кг</strong></span>` : ''}
+                </div>` : ''}
             </div>
           </div>
           <button class="icon-btn" data-action="modal-close-btn" aria-label="Закрыть">${icon('x')}</button>

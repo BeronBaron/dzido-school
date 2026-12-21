@@ -778,6 +778,7 @@ textarea.input { resize: vertical; min-height: 46px; }
 .norm-pill__text { color: var(--muted); }
 .norm-pill strong { font-weight: 700; }
 .norm-fields { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .custom-exercises { display: flex; flex-direction: column; gap: 10px; border-top: 1px dashed var(--line-strong); padding-top: 14px; }
 .custom-list { display: flex; flex-direction: column; gap: 10px; }
 .custom-row { display: grid; grid-template-columns: minmax(0, 1fr) 104px 112px 36px; gap: 10px; align-items: end; }

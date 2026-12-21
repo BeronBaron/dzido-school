@@ -23,6 +23,8 @@ db.exec(`
     team_code TEXT UNIQUE,
     teacher_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
     team_id INTEGER REFERENCES teams(id) ON DELETE SET NULL,
+    height_cm INTEGER,
+    weight_kg REAL,
     created_at TEXT NOT NULL
   );
 
@@ -170,6 +172,14 @@ db.exec(`
   }
 })();
 
+// Рост и вес ученика указываются при регистрации. В старых базах этих
+// колонок нет — добавляем их без потери данных.
+(function migrateStudentBodyMetrics() {
+  const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  if (!cols.includes('height_cm')) db.exec('ALTER TABLE users ADD COLUMN height_cm INTEGER');
+  if (!cols.includes('weight_kg')) db.exec('ALTER TABLE users ADD COLUMN weight_kg REAL');
+})();
+
 // Бег раньше хранился в километрах (tasks.run_km). Теперь основная единица —
 // метры (tasks.run_m), а километры показываются в интерфейсе только для
 // значений от 1000 м. Конвертируем существующую базу один раз.
@@ -266,8 +276,8 @@ function seed() {
   const today = localDateISO();
 
   const insertUser = db.prepare(`
-    INSERT INTO users (role, name, email, password_hash, team_name, team_code, teacher_id, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO users (role, name, email, password_hash, team_name, team_code, teacher_id, height_cm, weight_kg, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertTask = db.prepare(`
     INSERT INTO tasks (teacher_id, date, pullups, squats, run_m, note, created_at)
@@ -287,16 +297,16 @@ function seed() {
   try {
     const coachId = Number(insertUser.run(
       'teacher', 'Александр Носов', 'coach@dzido.ru', hashPassword('demo1234'),
-      'ДЗЮДО · команда Носова', 'DZIDO-N7K2', null, now,
+      'ДЗЮДО · команда Носова', 'DZIDO-N7K2', null, null, null, now,
     ).lastInsertRowid);
 
     const students = [
-      ['Марк Волков', 'mark@dzido.ru'],
-      ['Алиса Соколова', 'alisa@dzido.ru'],
-      ['Тимур Белов', 'timur@dzido.ru'],
-      ['Соня Лебедева', 'sonya@dzido.ru'],
-    ].map(([name, email]) => Number(insertUser.run(
-      'student', name, email, hashPassword('demo1234'), null, null, coachId, now,
+      ['Марк Волков', 'mark@dzido.ru', 176, 68.5],
+      ['Алиса Соколова', 'alisa@dzido.ru', 165, 52.3],
+      ['Тимур Белов', 'timur@dzido.ru', 182, 74.8],
+      ['Соня Лебедева', 'sonya@dzido.ru', 160, 49.6],
+    ].map(([name, email, heightCm, weightKg]) => Number(insertUser.run(
+      'student', name, email, hashPassword('demo1234'), null, null, coachId, heightCm, weightKg, now,
     ).lastInsertRowid));
 
     const taskByDate = new Map();

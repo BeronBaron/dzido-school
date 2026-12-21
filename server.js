@@ -47,7 +47,8 @@ function currentUser(req) {
   const token = parseCookies(req).dzido_session;
   if (!token) return null;
   return db.prepare(`
-    SELECT u.id, u.role, u.name, u.email, u.team_name, u.team_code, u.teacher_id, u.team_id
+    SELECT u.id, u.role, u.name, u.email, u.team_name, u.team_code, u.teacher_id, u.team_id,
+           u.height_cm, u.weight_kg
     FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token = ?
   `).get(token) || null;
@@ -85,6 +86,8 @@ function publicUser(user) {
     name: user.name,
     email: user.email,
     teacherId: user.teacher_id,
+    heightCm: user.height_cm != null ? user.height_cm : null,
+    weightKg: user.weight_kg != null ? user.weight_kg : null,
   };
   if (user.role === 'teacher') {
     const teams = getTeams(user.id);
@@ -167,13 +170,13 @@ function generateTeamCode() {
 function getTeamStudents(teacherId, teamId = null) {
   if (teamId) {
     return db.prepare(`
-      SELECT id, name, email, created_at, team_id
+      SELECT id, name, email, created_at, team_id, height_cm, weight_kg
       FROM users WHERE role = 'student' AND teacher_id = ? AND team_id = ?
       ORDER BY name
     `).all(teacherId, teamId);
   }
   return db.prepare(`
-    SELECT id, name, email, created_at, team_id
+    SELECT id, name, email, created_at, team_id, height_cm, weight_kg
     FROM users WHERE role = 'student' AND teacher_id = ?
     ORDER BY name
   `).all(teacherId);
@@ -247,6 +250,8 @@ function getTeamStats(teacherId, teamId = null) {
       email: student.email,
       createdAt: student.created_at,
       teamId: student.team_id,
+      heightCm: student.height_cm != null ? student.height_cm : null,
+      weightKg: student.weight_kg != null ? student.weight_kg : null,
       points,
       spent,
       balance: Math.max(0, points - spent),
@@ -470,6 +475,15 @@ app.post('/api/register/student', (req, res) => {
   if (!EMAIL_RE.test(email)) return res.status(400).json({ error: 'Некорректный email' });
   if (password.length < 6) return res.status(400).json({ error: 'Пароль должен быть не короче 6 символов' });
 
+  const rawHeight = String(req.body.heightCm ?? '').trim() === '' ? NaN : toNumber(req.body.heightCm, NaN);
+  const rawWeight = String(req.body.weightKg ?? '').trim() === '' ? NaN : toNumber(req.body.weightKg, NaN);
+  if (!Number.isFinite(rawHeight)) return res.status(400).json({ error: 'Укажите рост в сантиметрах' });
+  if (rawHeight < 50 || rawHeight > 250) return res.status(400).json({ error: 'Рост должен быть от 50 до 250 см' });
+  if (!Number.isFinite(rawWeight)) return res.status(400).json({ error: 'Укажите вес в килограммах' });
+  if (rawWeight < 20 || rawWeight > 300) return res.status(400).json({ error: 'Вес должен быть от 20 до 300 кг' });
+  const heightCm = Math.round(rawHeight);
+  const weightKg = Math.round(rawWeight * 10) / 10;
+
   const team = db.prepare('SELECT * FROM teams WHERE UPPER(code) = ?').get(teamCode);
   if (!team) return res.status(404).json({ error: 'Команда с таким кодом не найдена' });
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
@@ -477,9 +491,12 @@ app.post('/api/register/student', (req, res) => {
   }
 
   const result = db.prepare(`
-    INSERT INTO users (role, name, email, password_hash, team_name, team_code, teacher_id, team_id, created_at)
-    VALUES ('student', ?, ?, ?, NULL, NULL, ?, ?, ?)
-  `).run(name, email, hashPassword(password), team.teacher_id, team.id, localDateTime());
+    INSERT INTO users (role, name, email, password_hash, team_name, team_code, teacher_id, team_id,
+      height_cm, weight_kg, created_at)
+    VALUES ('student', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)
+  `).run(
+    name, email, hashPassword(password), team.teacher_id, team.id, heightCm, weightKg, localDateTime(),
+  );
 
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(result.lastInsertRowid));
   createSession(user.id, res);
@@ -579,7 +596,7 @@ app.get('/api/teacher/students', requireAuth, requireTeacher, (req, res) => {
 app.get('/api/teacher/students/:id', requireAuth, requireTeacher, (req, res) => {
   const id = Number(req.params.id);
   const student = db.prepare(`
-    SELECT u.id, u.name, u.email, u.created_at, u.team_id, t.name AS team_name
+    SELECT u.id, u.name, u.email, u.created_at, u.team_id, u.height_cm, u.weight_kg, t.name AS team_name
     FROM users u LEFT JOIN teams t ON t.id = u.team_id
     WHERE u.id = ? AND u.role = 'student' AND u.teacher_id = ?
   `).get(id, req.user.id);

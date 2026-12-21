@@ -91,7 +91,7 @@ const Auth = {
     return `
       <div class="auth-form-head">
         <h2>Создать аккаунт</h2>
-        <p class="muted">${teacher ? 'Аккаунт учителя подтверждается кодом школы.' : 'Ученик вступает в команду по коду учителя.'}</p>
+        <p class="muted">${teacher ? 'Аккаунт учителя подтверждается кодом школы.' : 'Ученик вступает в команду по коду учителя и указывает рост и вес.'}</p>
         ${teacher ? '<p class="muted small">После регистрации можно создавать другие команды и менять их коды в разделе «Команды».</p>' : ''}
       </div>
       <div class="segmented" role="tablist" aria-label="Роль">
@@ -121,6 +121,16 @@ const Auth = {
             <input class="input" name="inviteCode" required placeholder="DZIDO-XXXX" autocomplete="off">
             <span class="field-hint">${inviteHint || 'Код выдаёт администрация школы.'}</span>
           </label>` : `
+          <div class="field-pair">
+            <label class="field">
+              <span>Рост, см</span>
+              <input class="input" type="number" name="heightCm" required min="50" max="250" step="1" inputmode="numeric" placeholder="170">
+            </label>
+            <label class="field">
+              <span>Вес, кг</span>
+              <input class="input" type="number" name="weightKg" required min="20" max="300" step="0.1" inputmode="decimal" placeholder="60">
+            </label>
+          </div>
           <label class="field">
             <span>Код команды</span>
             <input class="input" name="teamCode" required placeholder="DZIDO-XXXX" autocomplete="off">
@@ -176,6 +186,8 @@ const Auth = {
           name: fd.get('name'),
           email: fd.get('email'),
           password: fd.get('password'),
+          heightCm: fd.get('heightCm'),
+          weightKg: fd.get('weightKg'),
           teamCode: fd.get('teamCode'),
         }));
       }
