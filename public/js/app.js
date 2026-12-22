@@ -205,6 +205,24 @@ document.addEventListener('input', (event) => {
     if (approve) approve.disabled = Boolean(message);
     return;
   }
+  if (el.matches('[data-review-result]')) {
+    const card = el.closest('[data-review-id]');
+    if (!card) return;
+    const box = card.querySelector('[data-result-error]');
+    if (box) {
+      box.textContent = '';
+      box.classList.add('hidden');
+    }
+    el.classList.remove('is-invalid');
+    return;
+  }
+  if (el.matches('form[data-form="upload"] [name="resultValue"]') && el.dataset.aiFilled === '1') {
+    // Ученик сам исправил подставленное ИИ число — снимаем подсветку
+    // «заполнено ИИ», чтобы было видно, что итог теперь ручной.
+    delete el.dataset.aiFilled;
+    el.classList.remove('is-ai-filled');
+    return;
+  }
   if (!el.matches('[data-filter]')) return;
   const query = el.value.trim().toLowerCase();
   document.querySelectorAll('.team-row').forEach((row) => {

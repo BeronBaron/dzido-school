@@ -3,6 +3,10 @@
 const Student = {
   views: {},
   _today: null,
+  _uploadMeta: null,
+  _analysis: null,
+  _analysisSeq: 0,
+  _aiResult: null,
 
   // -------------------------------------------------------------------------
   // Сегодня
@@ -109,6 +113,7 @@ const Student = {
           Норма: ${UI.normText(meta.norm, meta.unit)}
           ${sub && sub.result_value != null ? ` · твой результат: ${UI.normText(sub.result_value, meta.unit)}` : ''}
         </div>
+        ${sub && sub.ai ? `<div class="exercise-ai">${UI.aiBadge(sub.ai, { reviewed: true })}</div>` : ''}
         ${sub && sub.status === 'rejected' && sub.teacher_comment
           ? `<div class="exercise-comment">${icon('alert')} <span>${esc(sub.teacher_comment)}</span></div>` : ''}
       </div>
@@ -122,10 +127,18 @@ const Student = {
     const ex = UI.taskExercises(data.task, { onlyPositive: true }).find((item) => item.key === exercise);
     if (!ex) return toast('Это упражнение не входит в задание на сегодня', 'error');
     const meta = {
+      key: ex.key,
       label: ex.label || 'Упражнение',
       unit: ex.unit || 'раз',
       icon: ex.icon || 'dumbbell',
       norm: ex.norm,
+    };
+    this._aiResult = null;
+    this._uploadMeta = {
+      ...meta,
+      exerciseType: typeof RepCounter !== 'undefined'
+        ? RepCounter.detectExerciseType(meta)
+        : null,
     };
     UI.openModal(`
       <div class="modal-head">
@@ -137,6 +150,14 @@ const Student = {
       </div>
       <div class="norm-banner">${icon(meta.icon)} <span>Норма учителя: <strong>${UI.normText(meta.norm, meta.unit)}</strong></span></div>
       <form class="stack" data-form="upload" data-exercise="${esc(exercise)}">
+        <input type="hidden" name="aiStatus" data-ai-field="aiStatus" value="">
+        <input type="hidden" name="aiExercise" data-ai-field="aiExercise" value="">
+        <input type="hidden" name="aiCount" data-ai-field="aiCount" value="">
+        <input type="hidden" name="aiConfidence" data-ai-field="aiConfidence" value="">
+        <input type="hidden" name="aiReason" data-ai-field="aiReason" value="">
+        <input type="hidden" name="aiWarnings" data-ai-field="aiWarnings" value="">
+        <input type="hidden" name="aiModel" data-ai-field="aiModel" value="">
+        <input type="hidden" name="aiDurationMs" data-ai-field="aiDurationMs" value="">
         <label class="upload-drop">
           <span class="upload-drop__icon">${icon('upload')}</span>
           <strong>Выбрать видео</strong>
@@ -144,15 +165,16 @@ const Student = {
           <input type="file" name="video" accept="video/*" required>
         </label>
         <div id="upload-preview" class="upload-preview hidden"></div>
+        <div id="ai-result" class="ai-result hidden" aria-live="polite"></div>
         <label class="field">
           <span>Ваш результат (${esc(meta.unit)})</span>
-          <input class="input" type="number" name="resultValue" min="0" step="1" placeholder="Например, ${fmtNum(meta.norm)}">
+          <input class="input" type="number" name="resultValue" min="0" step="1" inputmode="numeric" placeholder="Например, ${fmtNum(meta.norm)}">
         </label>
         <label class="field">
           <span>Комментарий учителю (необязательно)</span>
           <textarea class="input" name="comment" rows="2" maxlength="500" placeholder="Самочувствие, условия, нюансы..."></textarea>
         </label>
-        <button class="btn btn--accent btn--block" type="submit">${icon('upload')} Отправить на проверку</button>
+        <button class="btn btn--accent btn--block" type="submit" data-upload-submit>${icon('upload')} Отправить на проверку</button>
       </form>
     `);
     return undefined;
@@ -162,23 +184,279 @@ const Student = {
     const file = input.files && input.files[0];
     const box = document.getElementById('upload-preview');
     if (!file || !box) return;
+    this.cancelAnalysis({ silent: true });
+    this._aiResult = null;
+    const form = input.closest('form');
+    if (form) {
+      form.querySelectorAll('[data-ai-field]').forEach((el) => { el.value = ''; });
+      const resultInput = form.querySelector('[name="resultValue"]');
+      if (resultInput) {
+        resultInput.value = '';
+        delete resultInput.dataset.aiFilled;
+        resultInput.classList.remove('is-ai-filled');
+      }
+    }
+    const resultBox = document.getElementById('ai-result');
+    if (resultBox) {
+      resultBox.className = 'ai-result hidden';
+      resultBox.innerHTML = '';
+    }
+    const submit = form ? form.querySelector('[data-upload-submit]') : null;
+    if (submit) {
+      submit.disabled = false;
+      submit.innerHTML = `${icon('upload')} Отправить на проверку`;
+    }
+
+    const meta = this._uploadMeta || {};
+    const type = meta.exerciseType || null;
     UI.setUploadPreviewUrl(URL.createObjectURL(file));
     box.classList.remove('hidden');
     box.innerHTML = `
-      <video class="upload-preview__video" src="${UI.getUploadPreviewUrl()}" controls playsinline muted></video>
+      <div class="pose-stage" id="pose-stage" data-state="${type ? 'analyzing' : 'idle'}">
+        <video class="upload-preview__video" id="upload-video" src="${UI.getUploadPreviewUrl()}" controls playsinline muted preload="auto"></video>
+        <canvas class="pose-canvas" id="pose-canvas" aria-hidden="true"></canvas>
+        <div class="pose-badge hidden" id="pose-badge">
+          <span class="pose-badge__label">${esc(type && RepCounter.TYPE_LABELS[type] ? RepCounter.TYPE_LABELS[type] : meta.label || 'Упражнение')}</span>
+          <strong class="pose-badge__count" id="pose-count">× 0</strong>
+        </div>
+        <div class="pose-progress hidden" id="pose-progress"><span id="pose-progress-bar"></span></div>
+      </div>
       <div class="upload-preview__meta">
         ${icon('video')}
         <span class="grow"><strong>${esc(file.name)}</strong><span class="muted small block">${(file.size / 1024 / 1024).toFixed(1)} МБ</span></span>
+      </div>
+      <div class="pose-controls">
+        <div class="pose-status" id="pose-status" role="status" aria-live="polite"></div>
+        <button type="button" class="btn btn--soft btn--sm hidden" data-action="ai-cancel" id="pose-cancel">${icon('x')} Отменить анализ</button>
       </div>`;
+
+    const video = box.querySelector('#upload-video');
+    const canvas = box.querySelector('#pose-canvas');
+    if (video) {
+      video.addEventListener('play', () => {
+        const stage = box.querySelector('#pose-stage');
+        if (stage && stage.dataset.state === 'done') stage.classList.add('pose-stage--replay');
+      });
+    }
+    this.startAnalysis({ video, canvas });
+  },
+
+  async startAnalysis({ video, canvas }) {
+    const meta = this._uploadMeta || {};
+    const form = document.querySelector('form[data-form="upload"]');
+    const type = meta.exerciseType || null;
+    if (!form || !video || !canvas) return;
+    if (!type || typeof PoseEngine === 'undefined' || typeof RepCounter === 'undefined') {
+      this.applyAiResult({
+        status: 'skipped',
+        exercise: type || null,
+        exerciseLabel: meta.label || null,
+        count: null,
+        confidence: null,
+        reason: type ? 'ИИ-анализ недоступен в этом браузере' : 'Для этого упражнения ИИ-подсчёт не предусмотрен',
+        warnings: [],
+        model: 'pose_landmarker_lite',
+        durationMs: 0,
+      });
+      return;
+    }
+
+    const token = { cancelled: false };
+    const runId = (this._analysisSeq += 1);
+    this._analysis = { token, runId };
+
+    const submit = form.querySelector('[data-upload-submit]');
+    const stage = document.getElementById('pose-stage');
+    const badge = document.getElementById('pose-badge');
+    const countEl = document.getElementById('pose-count');
+    const progress = document.getElementById('pose-progress');
+    const bar = document.getElementById('pose-progress-bar');
+    const statusEl = document.getElementById('pose-status');
+    const cancel = document.getElementById('pose-cancel');
+
+    if (submit) {
+      submit.disabled = true;
+      submit.innerHTML = `<span class="spinner spinner--sm"></span> ИИ анализирует видео…`;
+    }
+    if (stage) {
+      stage.dataset.state = 'analyzing';
+      stage.classList.remove('pose-stage--replay');
+    }
+    if (badge) badge.classList.remove('hidden');
+    if (countEl) countEl.textContent = '× 0';
+    if (progress) progress.classList.remove('hidden');
+    if (bar) bar.style.width = '0%';
+    if (cancel) cancel.classList.remove('hidden');
+    if (statusEl) statusEl.innerHTML = `<span class="spinner spinner--sm"></span> <span>Готовим ИИ-анализ…</span>`;
+
+    const isCurrent = () => Boolean(this._analysis && this._analysis.token === token);
+    try {
+      const result = await PoseEngine.analyzeVideo({
+        video,
+        canvas,
+        exerciseType: type,
+        exerciseLabel: meta.label,
+        token,
+        onStage: (stageName) => {
+          if (!isCurrent() || !statusEl) return;
+          if (stageName === 'loading') {
+            statusEl.innerHTML = `<span class="spinner spinner--sm"></span> <span>Загружаем ИИ-модель…</span>`;
+          } else if (stageName === 'running') {
+            statusEl.innerHTML = `<span class="spinner spinner--sm"></span> <span>Анализируем видео… 0%</span>`;
+          }
+        },
+        onProgress: ({ progress: p }) => {
+          if (!isCurrent()) return;
+          const pct = Math.max(0, Math.min(100, Math.round(p * 100)));
+          if (bar) bar.style.width = `${pct}%`;
+          if (statusEl && stage && stage.dataset.state === 'analyzing') {
+            statusEl.innerHTML = `<span class="spinner spinner--sm"></span> <span>Анализируем видео… ${pct}%</span>`;
+          }
+        },
+        onCount: (count) => {
+          if (!isCurrent() || !countEl) return;
+          countEl.textContent = `× ${count}`;
+          countEl.classList.remove('is-bump');
+          void countEl.offsetWidth;
+          countEl.classList.add('is-bump');
+        },
+      });
+      if (!isCurrent()) return;
+      this._analysis = null;
+      this.applyAiResult(result);
+    } catch (err) {
+      if (!isCurrent()) return;
+      this._analysis = null;
+      this.applyAiResult({
+        status: 'failed',
+        exercise: type,
+        exerciseLabel: meta.label,
+        count: 0,
+        confidence: null,
+        reason: 'Сбой ИИ-анализа',
+        warnings: ['Не получилось обработать видео. Введите результат вручную.'],
+        model: 'pose_landmarker_lite',
+        durationMs: 0,
+      });
+    }
+  },
+
+  cancelAnalysis(opts = {}) {
+    const current = this._analysis;
+    if (!current) return;
+    current.token.cancelled = true;
+    this._analysis = null;
+    if (opts.silent) return;
+    const meta = this._uploadMeta || {};
+    this.applyAiResult({
+      status: 'skipped',
+      exercise: meta.exerciseType || null,
+      exerciseLabel: meta.label || null,
+      count: null,
+      confidence: null,
+      reason: 'Анализ отменён — введите результат вручную',
+      warnings: [],
+      model: 'pose_landmarker_lite',
+      durationMs: 0,
+    });
+  },
+
+  applyAiResult(result, opts = {}) {
+    this._aiResult = result;
+    const form = document.querySelector('form[data-form="upload"]');
+    const meta = this._uploadMeta || {};
+    if (!form) return;
+
+    const setField = (name, value) => {
+      const el = form.querySelector(`[data-ai-field="${name}"]`);
+      if (el) el.value = value == null ? '' : String(value);
+    };
+    setField('aiStatus', result.status);
+    setField('aiExercise', result.exercise || '');
+    setField('aiCount', result.count == null ? '' : result.count);
+    setField('aiConfidence', result.confidence == null ? '' : result.confidence);
+    setField('aiReason', result.reason || '');
+    setField('aiWarnings', JSON.stringify(result.warnings || []));
+    setField('aiModel', result.model || '');
+    setField('aiDurationMs', result.durationMs || 0);
+
+    const submit = form.querySelector('[data-upload-submit]');
+    if (submit) {
+      submit.disabled = false;
+      submit.innerHTML = `${icon('upload')} Отправить на проверку`;
+    }
+    const cancel = document.getElementById('pose-cancel');
+    if (cancel) cancel.classList.add('hidden');
+    const progress = document.getElementById('pose-progress');
+    if (progress) progress.classList.add('hidden');
+    const statusEl = document.getElementById('pose-status');
+    if (statusEl) statusEl.innerHTML = '';
+
+    const stage = document.getElementById('pose-stage');
+    const badge = document.getElementById('pose-badge');
+    const countEl = document.getElementById('pose-count');
+    const resultBox = document.getElementById('ai-result');
+    const input = form.querySelector('[name="resultValue"]');
+    const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+    const warningsHtml = warnings.length
+      ? `<ul class="ai-result__warnings">${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>`
+      : '';
+
+    if (result.status === 'ok') {
+      if (stage) stage.dataset.state = 'done';
+      if (badge) badge.classList.remove('hidden');
+      if (countEl) countEl.textContent = `× ${result.count}`;
+      if (input && (!input.value.trim() || input.dataset.aiFilled === '1')) {
+        input.value = String(result.count);
+        input.dataset.aiFilled = '1';
+        input.classList.add('is-ai-filled');
+      }
+      const conf = result.confidence != null
+        ? ` · уверенность ${Math.round(result.confidence * 100)}%`
+        : '';
+      if (resultBox) {
+        resultBox.className = 'ai-result ai-result--ok';
+        resultBox.innerHTML = `
+          <div class="ai-result__head">${icon('sparkles')} <span>ИИ насчитал <strong>${result.count}</strong> ${UI.plural(result.count, ['повтор', 'повтора', 'повторов'])}${conf}</span></div>
+          ${warningsHtml}
+          <p class="ai-result__hint">Число подставлено в поле результата — проверь и исправь, если ИИ ошибся. Учитель всё равно проверит видео.</p>`;
+      }
+    } else {
+      const skipped = result.status === 'skipped';
+      if (stage) stage.dataset.state = skipped ? 'idle' : 'failed';
+      if (badge) {
+        if (skipped) {
+          badge.classList.add('hidden');
+        } else {
+          badge.classList.remove('hidden');
+          if (countEl) countEl.textContent = '× 0';
+        }
+      }
+      const rawReason = String(result.reason || (skipped ? 'анализ не выполнялся' : 'не удалось распознать повторы'))
+        .replace(/[.!]+$/, '');
+      const reason = rawReason ? rawReason.charAt(0).toLowerCase() + rawReason.slice(1) : rawReason;
+      const manualHint = /вручную/i.test(reason) ? '' : ' Введите результат вручную.';
+      if (resultBox) {
+        resultBox.className = `ai-result ${skipped ? 'ai-result--neutral' : 'ai-result--warn'}`;
+        resultBox.innerHTML = `
+          <div class="ai-result__head">${icon(skipped ? 'info' : 'alert')} <span>${skipped ? 'ИИ-проверка не выполнена' : 'ИИ не смог посчитать повторы'}: ${esc(reason)}.${manualHint}</span></div>
+          ${warningsHtml}`;
+      }
+    }
   },
 
   async submitUpload(form) {
+    if (this._analysis) {
+      toast('Дождитесь окончания ИИ-анализа или отмените его', 'info');
+      return;
+    }
     const fd = new FormData(form);
     fd.set('exercise', form.dataset.exercise);
     const btn = form.querySelector('button[type="submit"]');
     setBusy(btn, true, 'Загружаем видео…');
     try {
       await API.studentSubmit(fd);
+      this._aiResult = null;
       UI.closeModal();
       UI.celebrate({ count: 50 });
       toast('Видео отправлено на проверку', 'success');
@@ -413,6 +691,7 @@ const Student = {
           ${norm ? ` · норма ${UI.normText(norm, meta.unit)}` : ''}
           · ${UI.fmtTime(item.created_at)}
         </div>
+        ${item.ai ? `<div class="exercise-ai">${UI.aiBadge(item.ai, { reviewed: true })}</div>` : ''}
         ${item.teacher_comment ? `<div class="sub-comment">${icon('info')} <span>${esc(item.teacher_comment)}</span></div>` : ''}
       </div>
       ${item.hasVideo ? `<button class="icon-btn icon-btn--solid" data-action="open-video" data-id="${item.id}" title="Смотреть видео">${icon('play')}</button>` : ''}
@@ -425,6 +704,7 @@ const Student = {
 
   async handleAction(action, el) {
     if (action === 'upload') return this.openUpload(el.dataset.exercise);
+    if (action === 'ai-cancel') return this.cancelAnalysis();
     if (action === 'buy') return this.buy(el);
     return undefined;
   },

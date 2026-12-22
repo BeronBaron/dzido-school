@@ -331,6 +331,7 @@ const Teacher = {
           результат ${sub.result_value != null ? UI.normText(sub.result_value, meta.unit) : 'не указан'}
           ${norm ? ` · норма ${UI.normText(norm, meta.unit)}` : ''}
         </div>
+        ${sub.ai ? `<div class="exercise-ai">${UI.aiBadge(sub.ai, { reviewed: true })}</div>` : ''}
         ${sub.teacher_comment ? `<div class="sub-comment">${icon('info')} <span>${esc(sub.teacher_comment)}</span></div>` : ''}
       </div>
       ${sub.hasVideo ? `<button class="icon-btn icon-btn--solid" data-action="open-video" data-id="${sub.id}" title="Смотреть видео">${icon('play')}</button>` : ''}
@@ -738,6 +739,49 @@ const Teacher = {
     `;
   },
 
+  reviewAiBlock(item, meta) {
+    const ai = item.ai;
+    if (!ai || !ai.status) {
+      return `<div class="review-ai review-ai--none">${icon('sparkles')} <span>ИИ-проверка не приложена — определите итог по видео и комментарию ученика.</span></div>`;
+    }
+    const warnings = Array.isArray(ai.warnings) && ai.warnings.length
+      ? `<ul class="review-ai__warnings">${ai.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>`
+      : '';
+    if (ai.status === 'ok') {
+      const conf = ai.confidence != null ? Math.round(ai.confidence * 100) : null;
+      const typeLabel = ai.exercise && typeof RepCounter !== 'undefined' && RepCounter.TYPE_LABELS[ai.exercise]
+        ? RepCounter.TYPE_LABELS[ai.exercise] : null;
+      const studentDiff = item.result_value != null && Number(item.result_value) !== Number(ai.count)
+        ? `<span class="review-ai__diff">Ученик указал: <strong>${esc(UI.normText(item.result_value, meta.unit))}</strong></span>`
+        : '';
+      return `<div class="review-ai review-ai--ok">
+        <div class="review-ai__head">
+          ${icon('sparkles')}
+          <span>ИИ насчитал <strong>${ai.count}</strong> ${UI.plural(ai.count, ['повтор', 'повтора', 'повторов'])}</span>
+          ${conf != null ? `<span class="chip ${conf >= 70 ? 'chip--green' : 'chip--amber'}">уверенность ${conf}%</span>` : ''}
+          ${typeLabel ? `<span class="chip chip--neutral">${esc(typeLabel)}</span>` : ''}
+          ${studentDiff}
+        </div>
+        ${warnings}
+        <p class="review-ai__hint">Подтвердите число ИИ или исправьте его в поле «Итоговый результат» — оно сохранится как итог ученика.</p>
+      </div>`;
+    }
+    const rawReason = String(ai.reason || (ai.status === 'failed' ? 'не удалось распознать повторы' : 'анализ не выполнялся'))
+      .replace(/[.!]+$/, '');
+    const reason = rawReason ? rawReason.charAt(0).toLowerCase() + rawReason.slice(1) : rawReason;
+    if (ai.status === 'failed') {
+      return `<div class="review-ai review-ai--warn">
+        <div class="review-ai__head">${icon('alert')} <span>ИИ не смог посчитать повторы: ${esc(reason)}${ai.confidence != null ? ` · уверенность ${Math.round(ai.confidence * 100)}%` : ''}</span></div>
+        ${warnings}
+        <p class="review-ai__hint">Проверьте видео и укажите итоговое число вручную.</p>
+      </div>`;
+    }
+    return `<div class="review-ai review-ai--none">
+      <div class="review-ai__head">${icon('info')} <span>ИИ не считал повторы: ${esc(reason)}</span></div>
+      <p class="review-ai__hint">Укажите итоговое число вручную.</p>
+    </div>`;
+  },
+
   reviewCard(item) {
     const fallback = UI.exerciseMeta(item.exercise);
     const meta = {
@@ -748,6 +792,9 @@ const Teacher = {
     const norm = item.exercise_norm != null
       ? item.exercise_norm
       : normFor({ pullups: item.pullups, squats: item.squats, run_m: item.run_m }, item.exercise);
+    const prefill = item.result_value != null
+      ? String(Math.round(Number(item.result_value)))
+      : (item.ai && item.ai.status === 'ok' && item.ai.count != null ? String(item.ai.count) : '');
     return `<article class="card review-card" data-review-id="${item.id}">
       <div class="review-head">
         <div class="row">
@@ -763,16 +810,22 @@ const Teacher = {
         ? `<div class="video-box"><video controls preload="metadata" playsinline src="/api/submissions/${item.id}/video"></video></div>`
         : `<div class="video-stub">${icon('video')} <span>Видео не приложено (демо-сдача)</span></div>`}
       <div class="row wrap review-meta">
-        <span class="meta-pill">${icon(meta.icon)} Результат: <strong>${item.result_value != null ? UI.normText(item.result_value, meta.unit) : 'не указан'}</strong></span>
+        <span class="meta-pill">${icon(meta.icon)} Ученик указал: <strong>${item.result_value != null ? UI.normText(item.result_value, meta.unit) : 'не указан'}</strong></span>
         ${item.student_comment ? `<span class="meta-pill meta-pill--quote">«${esc(item.student_comment)}»</span>` : ''}
       </div>
+      ${this.reviewAiBlock(item, meta)}
       <div class="review-form">
         <div class="field field--score">
           <span>Оценка техники (1–10)</span>
           <input class="input" type="number" name="score" min="1" max="10" step="1" value="8" inputmode="numeric" aria-label="Оценка от 1 до 10" aria-describedby="score-error-${item.id}">
           <p class="field-error hidden" id="score-error-${item.id}" data-score-error role="alert"></p>
         </div>
-        <label class="field grow">
+        <label class="field">
+          <span>Итоговый результат (${esc(meta.unit)})</span>
+          <input class="input" type="number" name="resultValue" data-review-result min="0" step="1" inputmode="numeric" value="${esc(prefill)}" aria-label="Итоговый результат" aria-describedby="result-error-${item.id}">
+          <p class="field-error hidden" id="result-error-${item.id}" data-result-error role="alert"></p>
+        </label>
+        <label class="field review-comment">
           <span>Комментарий ученику</span>
           <input class="input" name="comment" maxlength="500" placeholder="За что зачёт или что исправить">
         </label>
@@ -789,7 +842,10 @@ const Teacher = {
     const id = Number(el.dataset.id);
     const decision = el.dataset.decision;
     const score = card?.querySelector('[name="score"]')?.value ?? '';
+    const resultInput = card?.querySelector('[name="resultValue"]');
+    const resultRaw = String(resultInput?.value ?? '').trim();
     const comment = card?.querySelector('[name="comment"]')?.value || '';
+
     const error = decision === 'approved' ? UI.scoreError(score) : '';
     if (error) {
       const box = card?.querySelector('[data-score-error]');
@@ -800,17 +856,47 @@ const Teacher = {
       card?.querySelector('[name="score"]')?.classList.add('is-invalid');
       return toast(error, 'error');
     }
+
+    let resultNum = null;
+    if (resultRaw !== '') {
+      resultNum = Number(resultRaw.replace(',', '.'));
+      if (!Number.isFinite(resultNum) || resultNum < 0 || resultNum > 10000000 || Math.floor(resultNum) !== resultNum) {
+        const resultError = 'Итоговый результат — целое число от 0';
+        const box = card?.querySelector('[data-result-error]');
+        if (box) {
+          box.textContent = resultError;
+          box.classList.remove('hidden');
+        }
+        resultInput?.classList.add('is-invalid');
+        return toast(resultError, 'error');
+      }
+    } else if (decision === 'approved') {
+      const resultError = 'Укажите итоговый результат';
+      const box = card?.querySelector('[data-result-error]');
+      if (box) {
+        box.textContent = resultError;
+        box.classList.remove('hidden');
+      }
+      resultInput?.classList.add('is-invalid');
+      return toast(resultError, 'error');
+    }
+
     const scoreNum = Number(score);
     setBusy(el, true);
     try {
-      await API.teacherReviewSubmit(id, {
+      const payload = {
         status: decision,
         score: decision === 'approved' ? scoreNum : null,
         comment,
-      });
+      };
+      if (resultNum != null) payload.resultValue = resultNum;
+      const res = await API.teacherReviewSubmit(id, payload);
       if (decision === 'approved') {
+        const suffix = res && res.aiReviewed
+          ? (res.aiCorrected ? ' · результат исправлен' : ' · результат ИИ подтверждён')
+          : '';
         UI.celebrate({ count: 70 });
-        toast(`Сдача зачтена · ${scoreNum}/10`, 'success');
+        toast(`Сдача зачтена · ${scoreNum}/10${suffix}`, 'success');
       } else {
         toast('Сдача отклонена', 'info');
       }

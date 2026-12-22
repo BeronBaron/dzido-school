@@ -270,6 +270,24 @@ function statusChip(status, score) {
   return `<span class="chip chip--amber">${icon('clock')} На проверке</span>`;
 }
 
+// Компактный бейдж ИИ-проверки: используется в карточках ученика и учителя.
+function aiBadge(ai, opts = {}) {
+  if (!ai || !ai.status) return '';
+  let text;
+  if (ai.status === 'ok') {
+    const conf = ai.confidence != null ? ` · уверенность ${Math.round(ai.confidence * 100)}%` : '';
+    text = `ИИ насчитал <strong>${ai.count}</strong>${opts.showConfidence ? conf : ''}`;
+  } else if (ai.status === 'failed') {
+    text = `ИИ не распознал: ${esc(ai.reason || 'нет полных повторов')}`;
+  } else {
+    text = `ИИ не считал: ${esc(ai.reason || 'не поддерживается')}`;
+  }
+  const state = opts.reviewed && ai.reviewed
+    ? `<span class="ai-pill__state">${ai.corrected ? 'исправлено учителем' : 'подтверждено'}</span>`
+    : '';
+  return `<span class="ai-pill ai-pill--${esc(ai.status)}">${icon('sparkles')} <span>${text}</span>${state ? ` ${state}` : ''}</span>`;
+}
+
 function orderChip(status) {
   if (status === 'fulfilled') return `<span class="chip chip--green">${icon('check')} Выдан</span>`;
   if (status === 'rejected') return `<span class="chip chip--red">${icon('x')} Возврат баллов</span>`;
@@ -304,6 +322,9 @@ function openModal(html, opts = {}) {
 }
 
 function closeModal() {
+  if (typeof Student !== 'undefined' && Student && typeof Student.cancelAnalysis === 'function') {
+    Student.cancelAnalysis({ silent: true });
+  }
   const root = document.getElementById('modal-root');
   if (root) root.innerHTML = '';
   document.body.classList.remove('no-scroll');
@@ -623,6 +644,7 @@ const UI = {
   normText,
   scoreError,
   statusChip,
+  aiBadge,
   orderChip,
   toast,
   openModal,

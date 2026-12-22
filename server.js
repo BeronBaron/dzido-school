@@ -367,6 +367,108 @@ function submissionExerciseMeta(row, task = null) {
 }
 
 // ---------------------------------------------------------------------------
+// ИИ-проверка видео: браузер считает повторы, сервер хранит результат как
+// непроверенные метаданные. Итоговое число и оценку всегда подтверждает учитель.
+// ---------------------------------------------------------------------------
+
+const AI_STATUSES = new Set(['ok', 'failed', 'skipped']);
+const AI_EXERCISES = new Set(['squats', 'pushups', 'pullups', 'jumps', 'jumping_jacks', 'situps']);
+
+function parseAiWarnings(value) {
+  let list = value;
+  if (typeof value === 'string') {
+    try { list = JSON.parse(value); } catch (err) { list = []; }
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((item) => cleanText(item, 200))
+    .filter(Boolean)
+    .slice(0, 8);
+}
+
+function submissionAiFromRow(row) {
+  if (!row || !row.ai_status) return null;
+  return {
+    status: row.ai_status,
+    exercise: row.ai_exercise || null,
+    count: row.ai_count != null ? Number(row.ai_count) : null,
+    confidence: row.ai_confidence != null ? Number(row.ai_confidence) : null,
+    reason: row.ai_reason || null,
+    warnings: parseAiWarnings(row.ai_warnings),
+    model: row.ai_model || null,
+    durationMs: row.ai_duration_ms != null ? Number(row.ai_duration_ms) : null,
+    analyzedAt: row.ai_analyzed_at || null,
+    reviewed: Boolean(row.ai_reviewed),
+    corrected: Boolean(row.ai_corrected),
+  };
+}
+
+function withoutAiColumns(row) {
+  const {
+    ai_status, ai_exercise, ai_count, ai_confidence, ai_reason, ai_warnings,
+    ai_model, ai_duration_ms, ai_analyzed_at, ai_reviewed, ai_corrected,
+    ...rest
+  } = row;
+  return rest;
+}
+
+const AI_COLUMNS_SQL = 'ai_status, ai_exercise, ai_count, ai_confidence, ai_reason, ai_warnings, ai_model, ai_duration_ms, ai_analyzed_at, ai_reviewed, ai_corrected';
+
+function readAiMeta(body) {
+  const status = cleanText(body.aiStatus, 16).toLowerCase();
+  if (!status) return { meta: null };
+  if (!AI_STATUSES.has(status)) return { error: 'Некорректный статус ИИ-проверки' };
+
+  const rawExercise = cleanText(body.aiExercise, 32).toLowerCase();
+  if (rawExercise && !AI_EXERCISES.has(rawExercise)) return { error: 'Неизвестный тип упражнения для ИИ-проверки' };
+  const exercise = rawExercise || null;
+
+  let count = null;
+  const rawCount = body.aiCount;
+  if (rawCount !== undefined && rawCount !== null && String(rawCount).trim() !== '') {
+    const num = Number(rawCount);
+    if (!Number.isFinite(num) || num < 0 || num > 100000 || Math.round(num) !== num) {
+      return { error: 'ИИ передал некорректное число повторов' };
+    }
+    count = num;
+  }
+  if (status === 'ok') {
+    if (!exercise) return { error: 'ИИ не указал упражнение' };
+    if (count == null) return { error: 'ИИ не передал число повторов' };
+  }
+
+  let confidence = null;
+  if (body.aiConfidence !== undefined && body.aiConfidence !== null && String(body.aiConfidence).trim() !== '') {
+    const num = Number(body.aiConfidence);
+    if (Number.isFinite(num)) confidence = Math.round(Math.max(0, Math.min(1, num)) * 100) / 100;
+  }
+
+  let durationMs = null;
+  if (body.aiDurationMs !== undefined && body.aiDurationMs !== null && String(body.aiDurationMs).trim() !== '') {
+    const num = Number(body.aiDurationMs);
+    if (Number.isFinite(num)) durationMs = Math.max(0, Math.min(3600000, Math.round(num)));
+  }
+
+  const rawModel = cleanText(body.aiModel, 64);
+  const model = /^[a-z0-9._-]+$/i.test(rawModel) ? rawModel : 'pose_landmarker_lite';
+  const reason = cleanText(body.aiReason, 200) || (status === 'skipped' ? 'ИИ-анализ не выполнялся' : null);
+  const warnings = parseAiWarnings(body.aiWarnings);
+
+  return {
+    meta: {
+      status,
+      exercise,
+      count: status === 'skipped' ? null : (count != null ? count : 0),
+      confidence,
+      reason,
+      warnings,
+      model,
+      durationMs,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Загрузка видео
 // ---------------------------------------------------------------------------
 
@@ -606,7 +708,7 @@ app.get('/api/teacher/students/:id', requireAuth, requireTeacher, (req, res) => 
   const submissions = db.prepare(`
     SELECT s.id, s.exercise, s.exercise_name, s.exercise_unit, s.exercise_icon, s.exercise_norm,
            s.status, s.score, s.teacher_comment, s.student_comment,
-           s.result_value, s.created_at, s.video_path,
+           s.result_value, s.created_at, s.video_path, s.${AI_COLUMNS_SQL.split(', ').join(', s.')},
            t.date AS task_date, t.pullups, t.squats, t.run_m
     FROM submissions s JOIN tasks t ON t.id = s.task_id
     WHERE s.student_id = ?
@@ -614,8 +716,9 @@ app.get('/api/teacher/students/:id', requireAuth, requireTeacher, (req, res) => 
   `).all(id).map((row) => {
     const { video_path: videoPath, ...rest } = row;
     return {
-      ...rest,
+      ...withoutAiColumns(rest),
       ...submissionExerciseMeta(row, { pullups: row.pullups, squats: row.squats, run_m: row.run_m }),
+      ai: submissionAiFromRow(row),
       hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
     };
   });
@@ -709,7 +812,7 @@ app.get('/api/teacher/tasks', requireAuth, requireTeacher, (req, res) => {
 app.get('/api/teacher/review', requireAuth, requireTeacher, (req, res) => {
   const items = db.prepare(`
     SELECT s.id, s.exercise, s.exercise_name, s.exercise_unit, s.exercise_icon, s.exercise_norm,
-           s.result_value, s.student_comment, s.created_at, s.video_path,
+           s.result_value, s.student_comment, s.created_at, s.video_path, s.${AI_COLUMNS_SQL.split(', ').join(', s.')},
            u.id AS student_id, u.name AS student_name, tm.name AS team_name,
            t.date AS task_date, t.pullups, t.squats, t.run_m
     FROM submissions s
@@ -721,8 +824,9 @@ app.get('/api/teacher/review', requireAuth, requireTeacher, (req, res) => {
   `).all(req.user.id).map((row) => {
     const { video_path: videoPath, ...rest } = row;
     return {
-      ...rest,
+      ...withoutAiColumns(rest),
       ...submissionExerciseMeta(row, { pullups: row.pullups, squats: row.squats, run_m: row.run_m }),
+      ai: submissionAiFromRow(row),
       hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
     };
   });
@@ -751,12 +855,45 @@ app.post('/api/teacher/review/:id', requireAuth, requireTeacher, (req, res) => {
   }
   const comment = cleanText(req.body.comment, 500);
 
-  db.prepare(`
-    UPDATE submissions SET status = ?, score = ?, teacher_comment = ?, reviewed_at = ?
-    WHERE id = ?
-  `).run(status, score, comment || null, localDateTime(), id);
+  const rawResult = req.body.resultValue;
+  const hasResult = rawResult !== undefined && rawResult !== null && String(rawResult).trim() !== '';
+  let resultValue = submission.result_value;
+  if (hasResult) {
+    const num = Number(String(rawResult).replace(',', '.'));
+    if (!Number.isFinite(num) || num < 0 || num > 10000000) {
+      return res.status(400).json({ error: 'Итоговый результат должен быть числом от 0' });
+    }
+    resultValue = Math.round(num);
+  } else if (status === 'approved' && resultValue == null) {
+    return res.status(400).json({ error: 'Укажите итоговый результат' });
+  }
 
-  return res.json({ ok: true });
+  // Учитель увидел ИИ-результат и подтвердил или исправил итоговое число.
+  const hasAi = Boolean(submission.ai_status);
+  const aiReviewed = hasAi ? 1 : 0;
+  let aiCorrected = 0;
+  if (hasAi) {
+    const aiCount = submission.ai_count == null ? null : Number(submission.ai_count);
+    if (submission.ai_status === 'ok' && aiCount != null && resultValue != null) {
+      aiCorrected = Number(resultValue) !== aiCount ? 1 : 0;
+    } else {
+      aiCorrected = resultValue != null ? 1 : 0;
+    }
+  }
+
+  db.prepare(`
+    UPDATE submissions
+    SET status = ?, score = ?, teacher_comment = ?, result_value = ?,
+        ai_reviewed = ?, ai_corrected = ?, reviewed_at = ?
+    WHERE id = ?
+  `).run(status, score, comment || null, resultValue, aiReviewed, aiCorrected, localDateTime(), id);
+
+  return res.json({
+    ok: true,
+    resultValue,
+    aiReviewed: Boolean(aiReviewed),
+    aiCorrected: Boolean(aiCorrected),
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -995,7 +1132,8 @@ app.get('/api/student/today', requireAuth, requireStudent, (req, res) => {
   const submissions = task
     ? db.prepare(`
         SELECT id, exercise, exercise_name, exercise_unit, exercise_icon, exercise_norm,
-               result_value, student_comment, status, score, teacher_comment, created_at, video_path
+               result_value, student_comment, status, score, teacher_comment, created_at, video_path,
+               ${AI_COLUMNS_SQL}
         FROM submissions WHERE student_id = ? AND task_id = ?
         ORDER BY created_at DESC
       `).all(req.user.id, task.id)
@@ -1008,8 +1146,9 @@ app.get('/api/student/today', requireAuth, requireStudent, (req, res) => {
     submissions: submissions.map((row) => {
       const { video_path: videoPath, ...rest } = row;
       return {
-        ...rest,
+        ...withoutAiColumns(rest),
         ...submissionExerciseMeta(row, task),
+        ai: submissionAiFromRow(row),
         hasVideo: Boolean(videoPath),
       };
     }),
@@ -1046,13 +1185,27 @@ app.post('/api/student/submissions', requireAuth, requireStudent, handleUpload, 
     ? null : Math.max(0, Math.round(toNumber(req.body.resultValue)));
   const comment = cleanText(req.body.comment, 500);
 
+  const aiResult = readAiMeta(req.body);
+  if (aiResult.error) return cleanup(400, aiResult.error);
+  const ai = aiResult.meta;
+
   const result = db.prepare(`
     INSERT INTO submissions (student_id, task_id, exercise, exercise_name, exercise_unit, exercise_icon, exercise_norm,
-      video_path, result_value, student_comment, status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      video_path, result_value, student_comment, status, created_at,
+      ai_status, ai_exercise, ai_count, ai_confidence, ai_reason, ai_warnings, ai_model, ai_duration_ms, ai_analyzed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     req.user.id, task.id, exercise, exerciseMeta.label, exerciseMeta.unit, exerciseMeta.icon, exerciseMeta.norm,
     req.file.filename, resultValue, comment || null, localDateTime(),
+    ai ? ai.status : null,
+    ai ? ai.exercise : null,
+    ai ? ai.count : null,
+    ai ? ai.confidence : null,
+    ai ? ai.reason : null,
+    ai ? JSON.stringify(ai.warnings) : null,
+    ai ? ai.model : null,
+    ai ? ai.durationMs : null,
+    ai ? localDateTime() : null,
   );
 
   return res.status(201).json({ id: Number(result.lastInsertRowid), ok: true });
@@ -1074,7 +1227,7 @@ app.get('/api/student/history', requireAuth, requireStudent, (req, res) => {
   const items = db.prepare(`
     SELECT s.id, s.exercise, s.exercise_name, s.exercise_unit, s.exercise_icon, s.exercise_norm,
            s.status, s.score, s.teacher_comment, s.student_comment,
-           s.result_value, s.created_at, s.video_path,
+           s.result_value, s.created_at, s.video_path, s.${AI_COLUMNS_SQL.split(', ').join(', s.')},
            t.date AS task_date, t.pullups, t.squats, t.run_m
     FROM submissions s JOIN tasks t ON t.id = s.task_id
     WHERE s.student_id = ?
@@ -1082,8 +1235,9 @@ app.get('/api/student/history', requireAuth, requireStudent, (req, res) => {
   `).all(req.user.id).map((row) => {
     const { video_path: videoPath, ...rest } = row;
     return {
-      ...rest,
+      ...withoutAiColumns(rest),
       ...submissionExerciseMeta(row, { pullups: row.pullups, squats: row.squats, run_m: row.run_m }),
+      ai: submissionAiFromRow(row),
       hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
     };
   });

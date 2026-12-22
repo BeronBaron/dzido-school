@@ -80,6 +80,17 @@ db.exec(`
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
     score INTEGER,
     teacher_comment TEXT,
+    ai_status TEXT,
+    ai_exercise TEXT,
+    ai_count INTEGER,
+    ai_confidence REAL,
+    ai_reason TEXT,
+    ai_warnings TEXT,
+    ai_model TEXT,
+    ai_duration_ms INTEGER,
+    ai_analyzed_at TEXT,
+    ai_reviewed INTEGER NOT NULL DEFAULT 0,
+    ai_corrected INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     reviewed_at TEXT
   );
@@ -146,6 +157,17 @@ db.exec(`
         status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
         score INTEGER,
         teacher_comment TEXT,
+        ai_status TEXT,
+        ai_exercise TEXT,
+        ai_count INTEGER,
+        ai_confidence REAL,
+        ai_reason TEXT,
+        ai_warnings TEXT,
+        ai_model TEXT,
+        ai_duration_ms INTEGER,
+        ai_analyzed_at TEXT,
+        ai_reviewed INTEGER NOT NULL DEFAULT 0,
+        ai_corrected INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         reviewed_at TEXT
       );
@@ -169,6 +191,28 @@ db.exec(`
     throw err;
   } finally {
     db.exec('PRAGMA foreign_keys = ON');
+  }
+})();
+
+// ИИ-проверка видео: результат браузерного подсчёта повторов и его проверка
+// учителем. Старые базы получают новые колонки без потери данных.
+(function migrateSubmissionAi() {
+  const cols = db.prepare('PRAGMA table_info(submissions)').all().map((c) => c.name);
+  const additions = [
+    ['ai_status', 'TEXT'],
+    ['ai_exercise', 'TEXT'],
+    ['ai_count', 'INTEGER'],
+    ['ai_confidence', 'REAL'],
+    ['ai_reason', 'TEXT'],
+    ['ai_warnings', 'TEXT'],
+    ['ai_model', 'TEXT'],
+    ['ai_duration_ms', 'INTEGER'],
+    ['ai_analyzed_at', 'TEXT'],
+    ['ai_reviewed', 'INTEGER NOT NULL DEFAULT 0'],
+    ['ai_corrected', 'INTEGER NOT NULL DEFAULT 0'],
+  ];
+  for (const [name, type] of additions) {
+    if (!cols.includes(name)) db.exec(`ALTER TABLE submissions ADD COLUMN ${name} ${type}`);
   }
 })();
 
@@ -285,8 +329,9 @@ function seed() {
   `);
   const insertSubmission = db.prepare(`
     INSERT INTO submissions (student_id, task_id, exercise, exercise_name, exercise_unit, exercise_icon, exercise_norm,
-      video_path, result_value, student_comment, status, score, teacher_comment, created_at, reviewed_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      video_path, result_value, student_comment, status, score, teacher_comment, created_at, reviewed_at,
+      ai_status, ai_exercise, ai_count, ai_confidence, ai_reason, ai_warnings, ai_model, ai_duration_ms, ai_analyzed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertTaskExercise = db.prepare(`
     INSERT INTO task_exercises (task_id, name, unit, norm, icon, sort, created_at)
@@ -359,31 +404,38 @@ function seed() {
               ? (score >= 9 ? 'Отличная техника, зачтено!' : 'Зачтено, следи за амплитудой.')
               : 'Не видно полной амплитуды на видео, повтори подход.',
             `${date}T${17 + k}:20:00`, `${date}T19:00:00`,
+            null, null, null, null, null, null, null, null, null,
           );
         }
       }
     });
 
-    // Демо-сдачи «на проверке» на сегодня (без видеофайла) и одно отклонение.
+    // Демо-сдачи «на проверке» на сегодня: без видеофайла, зато с разными
+    // состояниями ИИ-проверки (распознано, не распознано, бег без ИИ).
     insertSubmission.run(
       students[0], todayTask.id, 'pullups', 'Подтягивания', 'раз', 'pullups', todayTask.pullups,
       null, 14, 'Сделал 14 из 15, последний не дотянул.',
       'pending', null, null, `${today}T09:10:00`, null,
+      'ok', 'pullups', 13, 0.84, null, '[]', 'pose_landmarker_lite', 8400, `${today}T09:11:00`,
     );
     insertSubmission.run(
       students[1], todayTask.id, 'squats', 'Приседания', 'раз', 'squats', todayTask.squats,
       null, 50, null,
       'pending', null, null, `${today}T10:05:00`, null,
+      'ok', 'squats', 48, 0.91, null, '[]', 'pose_landmarker_lite', 9200, `${today}T10:06:00`,
     );
     insertSubmission.run(
       students[2], todayTask.id, `custom:${todayCustomId}`, 'Отжимания', 'раз', 'dumbbell', 30,
       null, 28, 'Сделал 28 из 30, последние два дались тяжело.',
       'pending', null, null, `${today}T10:40:00`, null,
+      'failed', 'pushups', 0, 0.3, 'Человек не распознан в кадре',
+      JSON.stringify(['Человек плохо распознаётся в кадре.']), 'pose_landmarker_lite', 6000, `${today}T10:41:00`,
     );
     insertSubmission.run(
       students[3], todayTask.id, 'run', 'Бег', 'м', 'run', todayTask.runM,
       null, 1200, 'Пробежала 1200 м, дальше не смогла.',
       'rejected', null, `Нужна дистанция не меньше ${todayTask.runM} м. Попробуй ещё раз.`, `${today}T08:30:00`, `${today}T09:00:00`,
+      null, null, null, null, null, null, null, null, null,
     );
 
     db.exec('COMMIT');
