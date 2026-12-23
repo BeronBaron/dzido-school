@@ -844,6 +844,14 @@ textarea.input { resize: vertical; min-height: 46px; }
   padding: 6px 8px;
   font-size: 0.78rem;
 }
+.custom-ai__count { max-width: 320px; }
+.custom-ai__count .input {
+  width: 130px;
+  max-width: 100%;
+  padding: 8px 10px;
+  font-weight: 600;
+}
+.custom-ai__count .field-hint { line-height: 1.35; }
 .field-hint--ai { display: flex; align-items: flex-start; gap: 6px; }
 .field-hint--ai .icon { flex: none; width: 14px; height: 14px; margin-top: 2px; }
 

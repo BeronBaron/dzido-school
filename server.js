@@ -307,17 +307,30 @@ function parseRefProfile(value) {
     const n = Number(v);
     return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : def;
   };
+  const reps = Math.round(num(obj.reps, 0, 9999, 0));
+  // aiReps — сколько повторов насчитал ИИ в видео-эталоне; reps — итоговое
+  // число, которое указал учитель (по умолчанию совпадает с aiReps).
+  const aiReps = Math.round(num(obj.aiReps, 0, 9999, reps));
   return {
     v: 1,
     channel,
     range: [roundTo(range[0], 2), roundTo(range[1], 2)],
     template: template.map((v) => roundTo(v, 3)),
-    reps: Math.round(num(obj.reps, 0, 9999, 0)),
+    reps,
+    aiReps,
     confidence: roundTo(num(obj.confidence, 0, 1, 0.5), 2),
     samples: Math.round(num(obj.samples, 0, 100000, 0)),
     durationMs: Math.round(num(obj.durationMs, 0, 3600000, 0)),
     coverage: roundTo(num(obj.coverage, 0, 1, 0), 2),
   };
+}
+
+// Учитель сам пишет, сколько повторов/подходов было в видео-эталоне:
+// подменяем reps в профиле, сохраняя исходное число ИИ в aiReps.
+function withTeacherRefReps(value, reps) {
+  const profile = parseRefProfile(value);
+  if (!profile || !Number.isInteger(reps) || reps < 0 || reps > 9999) return null;
+  return { ...profile, reps };
 }
 
 function refFileExists(filename) {
@@ -416,7 +429,16 @@ function readCustomExercises(input) {
     const aiEnabled = !(raw.aiEnabled === false || raw.aiEnabled === 'false' || raw.aiEnabled === 0 || raw.aiEnabled === '0');
     const rawCopy = Number(raw.copyFromId);
     const copyFromId = Number.isInteger(rawCopy) && rawCopy > 0 ? rawCopy : null;
-    list.push({ id, name, unit, norm, icon, aiEnabled, copyFromId });
+    // Сколько повторов/подходов было в видео-эталоне (вводит учитель).
+    let refReps = null;
+    if (raw.refReps !== undefined && raw.refReps !== null && raw.refReps !== '') {
+      const n = Number(raw.refReps);
+      if (!Number.isInteger(n) || n < 0 || n > 9999) {
+        return { error: `Укажите целое число повторов/подходов в видео-эталоне для «${name}» (от 0 до 9999)` };
+      }
+      refReps = n;
+    }
+    list.push({ id, name, unit, norm, icon, aiEnabled, copyFromId, refReps });
   }
   return { list };
 }
@@ -838,11 +860,15 @@ app.put('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
     const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.id, date);
 
     if (parsedCustom.list) {
-      const existingRows = db.prepare('SELECT id, ref_video FROM task_exercises WHERE task_id = ?').all(task.id);
+      const existingRows = db.prepare('SELECT id, ref_video, ai_profile FROM task_exercises WHERE task_id = ?').all(task.id);
       const existingById = new Map(existingRows.map((row) => [row.id, row]));
       const keepIds = new Set();
       const updateRow = db.prepare(`
         UPDATE task_exercises SET name = ?, unit = ?, norm = ?, icon = ?, sort = ?, ai_enabled = ?
+        WHERE id = ? AND task_id = ?
+      `);
+      const updateRowProfile = db.prepare(`
+        UPDATE task_exercises SET ai_profile = ?, ai_profile_at = ?
         WHERE id = ? AND task_id = ?
       `);
       const insertRow = db.prepare(`
@@ -858,6 +884,13 @@ app.put('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
         const aiEnabled = ex.aiEnabled ? 1 : 0;
         if (ex.id && existingById.has(ex.id)) {
           updateRow.run(ex.name, ex.unit, ex.norm, ex.icon, index, aiEnabled, ex.id, task.id);
+          // Учитель мог исправить число повторов/подходов в видео-эталоне.
+          if (ex.refReps != null) {
+            const updated = withTeacherRefReps(existingById.get(ex.id).ai_profile, ex.refReps);
+            if (updated) {
+              updateRowProfile.run(JSON.stringify(updated), localDateTime(), ex.id, task.id);
+            }
+          }
           keepIds.add(ex.id);
           return;
         }
@@ -878,6 +911,10 @@ app.put('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
                 refVideo = copiedName;
                 aiProfile = src.ai_profile || null;
                 aiProfileAt = src.ai_profile_at || null;
+                if (ex.refReps != null && aiProfile) {
+                  const updated = withTeacherRefReps(aiProfile, ex.refReps);
+                  if (updated) aiProfile = JSON.stringify(updated);
+                }
               } catch (copyErr) {
                 refVideo = null;
                 aiProfile = null;

@@ -635,16 +635,23 @@ const Teacher = {
     const refUrl = row.id && row.hasRefVideo
       ? (row.refVideoUrl || `/api/task-exercises/${row.id}/reference-video`)
       : '';
+    const refReps = profile ? Number(profile.reps) || 0 : 0;
+    // Сколько повторов в видео-эталоне насчитал ИИ (до правки учителем).
+    const refAiReps = profile
+      ? (profile.aiReps != null && Number.isFinite(Number(profile.aiReps)) ? Number(profile.aiReps) : refReps)
+      : 0;
     const info = {
       key,
       refVideo: Boolean(row.hasRefVideo),
       refOk: Boolean(row.hasRefVideo && profile),
-      refReps: profile ? Number(profile.reps) || 0 : 0,
+      refReps,
+      refAiReps,
       refConf: profile && profile.confidence != null ? Math.round(Number(profile.confidence) * 100) : null,
       refUrl,
       copyFrom: row.copyFromId || null,
       copyOk: Boolean(row.copyFromId && row.hasRefVideo && profile),
-      copyReps: profile ? Number(profile.reps) || 0 : 0,
+      copyReps: refReps,
+      copyAiReps: refAiReps,
       copyConf: profile && profile.confidence != null ? Math.round(Number(profile.confidence) * 100) : null,
     };
     const attrs = [
@@ -652,12 +659,14 @@ const Teacher = {
       row.id ? `data-custom-id="${row.id}"` : '',
       info.refVideo ? 'data-ref-video="1"' : '',
       info.refOk ? 'data-ref-ok="1"' : '',
-      info.refReps ? `data-ref-reps="${info.refReps}"` : '',
+      info.refOk ? `data-ref-reps="${info.refReps}"` : '',
+      info.refOk ? `data-ref-ai-reps="${info.refAiReps}"` : '',
       info.refConf != null ? `data-ref-conf="${info.refConf}"` : '',
       info.refUrl ? `data-ref-url="${esc(info.refUrl)}"` : '',
       info.copyFrom ? `data-copy-from="${info.copyFrom}"` : '',
       info.copyOk ? 'data-copy-ok="1"' : '',
-      info.copyReps ? `data-copy-reps="${info.copyReps}"` : '',
+      info.copyOk ? `data-copy-reps="${info.copyReps}"` : '',
+      info.copyOk ? `data-copy-ai-reps="${info.copyAiReps}"` : '',
       info.copyConf != null ? `data-copy-conf="${info.copyConf}"` : '',
     ].filter(Boolean).join(' ');
     return `<div class="custom-row" data-custom-row ${attrs}>
@@ -691,7 +700,7 @@ const Teacher = {
     const reps = Number(result.count) || 0;
     const conf = result.confidence != null ? Math.round(Number(result.confidence) * 100) : null;
     const parts = [reps > 0
-      ? `распознано ${reps} ${UI.plural(reps, ['повтор', 'повтора', 'повторов'])}`
+      ? `насчитано ${reps} ${UI.plural(reps, ['повтор', 'повтора', 'повторов'])}`
       : 'полный повтор не найден — ИИ сверит отдельные фазы движения'];
     if (conf != null) parts.push(`уверенность ${conf}%`);
     return parts.join(' · ');
@@ -700,6 +709,14 @@ const Teacher = {
   customRefHtml(info) {
     const state = this._refState.get(info.key) || null;
     const conf = (c) => (c != null && Number.isFinite(Number(c)) ? ` · уверенность ${c}%` : '');
+    const word = (n) => UI.plural(n, ['повтор', 'повтора', 'повторов']);
+    // Учитель сам пишет, сколько повторов/подходов было в видео-эталоне:
+    // число ИИ подставляется как подсказка, но его можно исправить.
+    const countField = (value, hint) => `<label class="field custom-ai__count">
+        <span>Сколько повторов/подходов в видео</span>
+        <input class="input" type="number" min="0" max="9999" step="1" inputmode="numeric" data-ref-count value="${value != null ? esc(value) : ''}" placeholder="Например, 10">
+        ${hint ? `<span class="field-hint">${esc(hint)}</span>` : ''}
+      </label>`;
     const fileInput = (label) => `<input class="input input--file" type="file" accept="video/*" data-ref-input aria-label="${esc(label)}">`;
     const clearBtn = `<button class="btn btn--ghost btn--sm" type="button" data-action="task-ref-clear">${icon('x')} Убрать</button>`;
     if (state && state.file) {
@@ -714,7 +731,9 @@ const Teacher = {
         const warnings = Array.isArray(state.result.warnings) && state.result.warnings.length
           ? `<ul class="custom-ai__warnings">${state.result.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>`
           : '';
+        const aiReps = Number(state.result.count) || 0;
         return `<div class="custom-ai__status custom-ai__status--ok">${icon('check')} <span data-custom-ref-status>ИИ разобрал эталон: ${esc(this.refSummary(state.result))}.</span></div>
+          ${countField(aiReps, `ИИ насчитал ${aiReps} ${word(aiReps)} — напишите своё число, если он ошибся.`)}
           ${warnings}${fileLine}`;
       }
       const res = state.result || {};
@@ -722,8 +741,17 @@ const Teacher = {
       return `<div class="custom-ai__status custom-ai__status--err">${icon('alert')} <span data-custom-ref-status>ИИ не смог разобрать видео: ${esc(reason)}. Загрузите другое видео или отключите ИИ-подсчёт.</span></div>${fileLine}`;
     }
     if (info.refOk) {
-      return `<div class="custom-ai__status custom-ai__status--ok">${icon('check')} <span>Видео-эталон загружено: ИИ распознал ${info.refReps} ${UI.plural(info.refReps, ['повтор', 'повтора', 'повторов'])}${conf(info.refConf)}.</span>
+      const ai = info.refAiReps != null ? info.refAiReps : info.refReps;
+      const manual = ai !== info.refReps;
+      const saved = manual
+        ? `Видео-эталон загружено: в видео ${info.refReps} ${word(info.refReps)} (указал учитель; ИИ насчитал ${ai}${conf(info.refConf)}).`
+        : `Видео-эталон загружено: в видео ${info.refReps} ${word(info.refReps)}${conf(info.refConf)}.`;
+      const hint = manual
+        ? `ИИ насчитал ${ai} ${word(ai)}, но сохранено число учителя. Можно исправить и сохранить задание.`
+        : `ИИ насчитал ${ai} ${word(ai)}; если ошибся — исправьте число и сохраните задание.`;
+      return `<div class="custom-ai__status custom-ai__status--ok">${icon('check')} <span>${esc(saved)}</span>
           ${info.refUrl ? `<a class="custom-ai__link" href="${esc(info.refUrl)}" target="_blank" rel="noopener">${icon('play')} Смотреть</a>` : ''}</div>
+        ${countField(info.refReps, hint)}
         <div class="custom-ai__file"><span class="muted small">Заменить видео-эталон:</span> ${fileInput('Заменить видео-эталон')}</div>`;
     }
     if (info.refVideo) {
@@ -731,27 +759,37 @@ const Teacher = {
         <div class="custom-ai__file">${fileInput('Загрузить другое видео-эталон')}</div>`;
     }
     if (info.copyFrom && info.copyOk) {
-      return `<div class="custom-ai__status">${icon('copy')} <span>Видео-эталон и настройки ИИ будут скопированы из вчерашнего задания (${info.copyReps} ${UI.plural(info.copyReps, ['повтор', 'повтора', 'повторов'])}${conf(info.copyConf)}).</span></div>
+      const ai = info.copyAiReps != null ? info.copyAiReps : info.copyReps;
+      const manual = ai !== info.copyReps;
+      return `<div class="custom-ai__status">${icon('copy')} <span>Видео-эталон и настройки ИИ будут скопированы из вчерашнего задания (в видео ${info.copyReps} ${word(info.copyReps)}${manual ? ` — указал учитель, ИИ насчитал ${ai}` : ''}${conf(info.copyConf)}).</span></div>
+        ${countField(info.copyReps, 'Если число неверное — исправьте его перед сохранением.')}
         <div class="custom-ai__file"><span class="muted small">Заменить видео-эталон:</span> ${fileInput('Заменить видео-эталон')}</div>`;
     }
     return `<div class="custom-ai__file">${fileInput('Видео-эталон упражнения')}</div>
-      <p class="field-hint">Короткое видео (5–30 с), как выполнять упражнение: человек в кадре целиком. ИИ разберёт движение и будет считать такие же повторы у учеников.</p>`;
+      <p class="field-hint">Короткое видео (5–30 с), как выполнять упражнение: человек в кадре целиком. ИИ разберёт движение и будет считать такие же повторы у учеников. Сколько повторов/подходов было в видео, вы сможете указать сами — ИИ только предложит своё число.</p>`;
   },
 
   updateRowRef(row) {
     if (!row) return;
     const profileReps = Number(row.dataset.refReps || 0);
+    const profileAiReps = row.dataset.refAiReps != null && row.dataset.refAiReps !== ''
+      ? Number(row.dataset.refAiReps) : profileReps;
+    const copyReps = Number(row.dataset.copyReps || 0);
+    const copyAiReps = row.dataset.copyAiReps != null && row.dataset.copyAiReps !== ''
+      ? Number(row.dataset.copyAiReps) : copyReps;
     const profileConf = row.dataset.refConf ? Number(row.dataset.refConf) : null;
     const info = {
       key: row.dataset.refKey,
       refVideo: row.dataset.refVideo === '1',
       refOk: row.dataset.refOk === '1',
       refReps: profileReps,
+      refAiReps: profileAiReps,
       refConf: profileConf,
       refUrl: row.dataset.refUrl || '',
       copyFrom: row.dataset.copyFrom ? Number(row.dataset.copyFrom) : null,
       copyOk: row.dataset.copyOk === '1',
-      copyReps: Number(row.dataset.copyReps || 0),
+      copyReps,
+      copyAiReps,
       copyConf: row.dataset.copyConf ? Number(row.dataset.copyConf) : null,
     };
     const box = row.querySelector('[data-custom-ref]');
@@ -829,6 +867,21 @@ const Teacher = {
     this.updateRowRef(row);
   },
 
+  // Число повторов/подходов в видео-эталоне, которое ввёл учитель.
+  // Пустое поле — берём значение по умолчанию (число ИИ или сохранённое).
+  readRefCount(row, fallback) {
+    const fallbackValue = fallback == null || !Number.isFinite(Number(fallback))
+      ? null
+      : Math.max(0, Math.min(9999, Math.round(Number(fallback))));
+    const input = row.querySelector('[data-ref-count]');
+    if (!input) return fallbackValue;
+    const raw = String(input.value == null ? '' : input.value).trim();
+    if (!raw) return fallbackValue;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < 0 || n > 9999) return null;
+    return n;
+  },
+
   taskHistoryRow(t, activeDate) {
     const chips = UI.taskExercises(t, { onlyPositive: true }).map((ex) => {
       if (ex.key === 'pullups') return `<span>${fmtNum(ex.norm)} подт.</span>`;
@@ -890,6 +943,7 @@ const Teacher = {
       const state = this._refState.get(key) || null;
       const copyFromId = row.dataset.copyFrom ? Number(row.dataset.copyFrom) : null;
       const index = customExercises.length;
+      let refReps = null;
       if (mode === 'ref') {
         if (state && state.file) {
           if (state.status === 'analyzing') {
@@ -904,6 +958,16 @@ const Teacher = {
           toast(`Загрузите видео-эталон для «${name}» или отключите ИИ-подсчёт.`, 'error');
           return;
         }
+        // Учитель сам указывает, сколько повторов/подходов было в видео:
+        // по умолчанию подставляем число ИИ или сохранённое значение.
+        const fallback = state && state.file
+          ? (Number(state.result && state.result.count) || 0)
+          : Number(id && row.dataset.refOk === '1' ? row.dataset.refReps : row.dataset.copyReps) || 0;
+        refReps = this.readRefCount(row, fallback);
+        if (refReps == null) {
+          toast(`Укажите целое число повторов/подходов в видео-эталоне для «${name}» (от 0 до 9999)`, 'error');
+          return;
+        }
       }
       customExercises.push({
         id,
@@ -912,9 +976,10 @@ const Teacher = {
         unit,
         aiEnabled: mode === 'ref',
         copyFromId: copyFromId || undefined,
+        refReps: mode === 'ref' ? refReps : undefined,
       });
       if (mode === 'ref' && state && state.file) {
-        pendingUploads.push({ index, name, file: state.file, result: state.result });
+        pendingUploads.push({ index, name, file: state.file, result: state.result, refReps });
       }
     }
 
@@ -937,9 +1002,11 @@ const Teacher = {
         try {
           if (btn) btn.innerHTML = '<span class="spinner"></span><span>Загружаем видео-эталон…</span>';
           await API.teacherTaskRefUpload(saved.id, up.file);
+          const aiReps = Number(up.result.count) || 0;
           await API.teacherTaskRefProfile(saved.id, {
-            profile: up.result.profile,
-            count: up.result.count,
+            // reps — число, которое указал учитель; aiReps — исходное число ИИ.
+            profile: { ...up.result.profile, reps: up.refReps, aiReps },
+            count: up.refReps,
             confidence: up.result.confidence,
           });
         } catch (err) {
