@@ -541,6 +541,630 @@
     return Math.sqrt(variance) / mean;
   }
 
+  // -------------------------------------------------------------------------
+  // Свои упражнения учителя: ИИ учится по видео-эталону.
+  // Учитель записывает короткое видео, как выполнять упражнение. Из него
+  // берётся самый выраженный канал движения (угол колена, локтя, бедра,
+  // плеча, высота таза, подъём корпуса, разведение рук и ног, подъём рук или
+  // прыжок) и форма одного повтора (шаблон «верх → низ → верх»). У ученика
+  // ИИ ищет циклы этого же канала и засчитывает только те, что по форме
+  // совпадают с эталоном.
+  // -------------------------------------------------------------------------
+
+  const REF_CHANNELS = [
+    { key: 'knee', label: 'сгибание колен', kind: 'angle', threshold: 12 },
+    { key: 'elbow', label: 'сгибание рук', kind: 'angle', threshold: 18 },
+    { key: 'hip', label: 'сгибание в бедре', kind: 'angle', threshold: 12 },
+    { key: 'shoulder', label: 'движение рук', kind: 'angle', threshold: 12 },
+    { key: 'hipHeight', label: 'опускание таза', kind: 'ratio', threshold: 0.16 },
+    { key: 'torsoRaise', label: 'подъём корпуса', kind: 'ratio', threshold: 0.16 },
+    { key: 'spread', label: 'разведение рук и ног', kind: 'ratio', threshold: 0.28 },
+    { key: 'armRaise', label: 'подъём рук', kind: 'ratio', threshold: 0.2 },
+    { key: 'bounce', label: 'прыжки', kind: 'ratio', threshold: 0.12 },
+  ];
+  const REF_CHANNEL_BY_KEY = {};
+  for (const ch of REF_CHANNELS) REF_CHANNEL_BY_KEY[ch.key] = ch;
+  const REF_TEMPLATE_LEN = 32;
+  const REF_ANGLE_TRIPLES = {
+    knee: [[LM.L_HIP, LM.L_KNEE, LM.L_ANKLE], [LM.R_HIP, LM.R_KNEE, LM.R_ANKLE]],
+    elbow: [[LM.L_SHOULDER, LM.L_ELBOW, LM.L_WRIST], [LM.R_SHOULDER, LM.R_ELBOW, LM.R_WRIST]],
+    hip: [[LM.L_SHOULDER, LM.L_HIP, LM.L_KNEE], [LM.R_SHOULDER, LM.R_HIP, LM.R_KNEE]],
+    shoulder: [[LM.L_ELBOW, LM.L_SHOULDER, LM.L_HIP], [LM.R_ELBOW, LM.R_SHOULDER, LM.R_HIP]],
+  };
+
+  function round2(n) { return Math.round(n * 100) / 100; }
+  function round3(n) { return Math.round(n * 1000) / 1000; }
+
+  // Каналы движения считаются по мировым координатам (они не зависят от
+  // ракурса), кроме прыжка: отрыв стоп от пола виден только в кадре.
+  class RefFeatureTracker {
+    constructor() {
+      this.baseHipY = null;
+      this.baseAnkleY = null;
+    }
+
+    compute(frame = {}) {
+      const normPts = toPoints(frame.landmarks, frame.aspect);
+      if (!normPts) return { values: null, vis: 0, pose: false };
+      const visibility = normPts.map((p) => p.v);
+      let points = normPts;
+      if (Array.isArray(frame.worldLandmarks) && frame.worldLandmarks.length >= 29) {
+        const world = toPoints(frame.worldLandmarks, 1, visibility);
+        if (world) points = world;
+      }
+      const values = {};
+      const visList = [];
+      for (const key of ['knee', 'elbow', 'hip', 'shoulder']) {
+        const res = pairAngle(points, REF_ANGLE_TRIPLES[key]);
+        values[key] = res ? res.value : null;
+        if (res) visList.push(res.vis);
+      }
+      const shoulderMid = midpoint(points, LM.L_SHOULDER, LM.R_SHOULDER);
+      const hipMid = midpoint(points, LM.L_HIP, LM.R_HIP);
+      const ankleMid = midpoint(points, LM.L_ANKLE, LM.R_ANKLE);
+      const wristMid = midpoint(points, LM.L_WRIST, LM.R_WRIST);
+      const torso = shoulderMid && hipMid ? dist3(shoulderMid, hipMid) : 0;
+      if (torso > 1e-4) {
+        values.hipHeight = ankleMid ? Math.abs(hipMid.y - ankleMid.y) / torso : null;
+        values.torsoRaise = clamp((hipMid.y - shoulderMid.y) / torso, -1.5, 1.5);
+        values.armRaise = wristMid ? (shoulderMid.y - wristMid.y) / torso : null;
+        if (ankleMid && wristMid && [LM.L_SHOULDER, LM.R_SHOULDER, LM.L_WRIST, LM.R_WRIST, LM.L_ANKLE, LM.R_ANKLE].every((i) => pointVisible(points[i]))) {
+          const shoulderWidth = dist3(points[LM.L_SHOULDER], points[LM.R_SHOULDER]);
+          values.spread = shoulderWidth > 0.03
+            ? (dist3(points[LM.L_WRIST], points[LM.R_WRIST]) + dist3(points[LM.L_ANKLE], points[LM.R_ANKLE])) / shoulderWidth
+            : null;
+        } else {
+          values.spread = null;
+        }
+        if (values.hipHeight != null && ankleMid) visList.push(Math.min(hipMid.v, ankleMid.v));
+        if (values.torsoRaise != null) visList.push(Math.min(shoulderMid.v, hipMid.v));
+        if (values.armRaise != null) visList.push(Math.min(shoulderMid.v, wristMid.v));
+      } else {
+        values.hipHeight = null;
+        values.torsoRaise = null;
+        values.armRaise = null;
+        values.spread = null;
+      }
+
+      // Прыжок: подъём таза и стоп в кадре относительно самого нижнего
+      // положения (пола). При приседе стопы остаются на месте, поэтому
+      // этот канал не срабатывает.
+      const nShoulder = midpoint(normPts, LM.L_SHOULDER, LM.R_SHOULDER);
+      const nHip = midpoint(normPts, LM.L_HIP, LM.R_HIP);
+      const nTorso = nShoulder && nHip ? dist3(nShoulder, nHip) : 0;
+      let bounce = null;
+      if (nTorso > 1e-4 && nHip) {
+        const hipY = (normPts[LM.L_HIP].y + normPts[LM.R_HIP].y) / 2;
+        this.baseHipY = this.baseHipY == null ? hipY : Math.max(this.baseHipY, hipY);
+        const hipRise = Math.max(0, this.baseHipY - hipY) / nTorso;
+        const la = normPts[LM.L_ANKLE];
+        const ra = normPts[LM.R_ANKLE];
+        if (pointVisible(la) && pointVisible(ra)) {
+          const ankleY = (la.y + ra.y) / 2;
+          this.baseAnkleY = this.baseAnkleY == null ? ankleY : Math.max(this.baseAnkleY, ankleY);
+          const ankleRise = Math.max(0, this.baseAnkleY - ankleY) / nTorso;
+          bounce = ankleRise;
+          visList.push(Math.min(la.v, ra.v));
+        } else {
+          bounce = hipRise * 0.5;
+        }
+      }
+      values.bounce = bounce;
+
+      const vis = visList.length ? visList.reduce((a, b) => a + b, 0) / visList.length : 0;
+      return { values, vis, pose: basicPoseVisible(normPts) };
+    }
+  }
+
+  function refQuantile(sorted, q) {
+    if (!sorted.length) return null;
+    const pos = (sorted.length - 1) * clamp(q, 0, 1);
+    const lo = Math.floor(pos);
+    const hi = Math.ceil(pos);
+    if (lo === hi) return sorted[lo];
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+  }
+
+  function refRobustRange(values) {
+    const sorted = values.slice().sort((a, b) => a - b);
+    const lo = refQuantile(sorted, 0.05);
+    const hi = refQuantile(sorted, 0.95);
+    return { lo, hi, range: hi - lo };
+  }
+
+  // Плотный сглаженный ряд канала: пропуски интерполируются, края
+  // заполняются ближайшим значением. Возвращает null, если годных кадров < 2.
+  function densifyRefSeries(samples, channel) {
+    const pts = [];
+    for (const s of samples) {
+      const v = s.values ? s.values[channel] : null;
+      if (Number.isFinite(v)) pts.push({ t: s.tMs, v });
+    }
+    if (pts.length < 2) return null;
+    const n = samples.length;
+    const raw = new Array(n);
+    let cursor = 0;
+    for (let i = 0; i < n; i += 1) {
+      const t = samples[i].tMs;
+      while (cursor < pts.length - 1 && pts[cursor + 1].t < t) cursor += 1;
+      const a = pts[cursor];
+      const b = pts[cursor + 1];
+      if (!b || t <= a.t) raw[i] = a.v;
+      else if (t >= b.t) raw[i] = b.v;
+      else raw[i] = a.v + ((b.v - a.v) * (t - a.t)) / (b.t - a.t);
+    }
+    const smooth = raw.slice();
+    for (let pass = 0; pass < 2; pass += 1) {
+      let prev = null;
+      for (let i = 0; i < n; i += 1) {
+        prev = prev == null ? smooth[i] : prev + 0.5 * (smooth[i] - prev);
+        smooth[i] = prev;
+      }
+    }
+    return { smooth, times: samples.map((s) => s.tMs), validCount: pts.length };
+  }
+
+  // Цикл повтора: пересечение верхнего порога → спуск ниже нижнего →
+  // возврат к верхнему. Порог берётся от устойчивого диапазона самого ряда,
+  // поэтому не зависит от роста, ракурса и глубины наклона.
+  function scanRefCycles(smooth, times, { lowT, highT, minLowMs = 80, minIntervalMs = 250 }) {
+    const cycles = [];
+    let phase = 'unknown';
+    let startIdx = null;
+    let lowIdx = null;
+    let lastEndT = -1e12;
+    for (let i = 0; i < smooth.length; i += 1) {
+      const v = smooth[i];
+      if (phase === 'unknown') {
+        if (v >= highT) {
+          phase = 'high';
+          startIdx = i;
+        } else if (v <= lowT) {
+          phase = 'low';
+          lowIdx = i;
+        }
+      } else if (phase === 'high') {
+        if (v <= lowT) {
+          phase = 'low';
+          lowIdx = i;
+        }
+      } else if (phase === 'low' && v >= highT) {
+        if (startIdx != null) {
+          const lowMs = times[i] - times[lowIdx];
+          const intervalMs = times[i] - lastEndT;
+          if (lowMs >= minLowMs && intervalMs >= minIntervalMs) {
+            cycles.push({ startIdx, lowIdx, endIdx: i });
+            lastEndT = times[i];
+          }
+        }
+        phase = 'high';
+        startIdx = i;
+        lowIdx = null;
+      }
+    }
+    return cycles;
+  }
+
+  function resampleRefSegment(values, startIdx, endIdx, len, minVal, maxVal) {
+    const span = Math.max(1, endIdx - startIdx);
+    const denom = Math.max(1e-9, maxVal - minVal);
+    const out = [];
+    for (let k = 0; k < len; k += 1) {
+      const pos = startIdx + (span * k) / (len - 1);
+      const i0 = Math.min(values.length - 1, Math.floor(pos));
+      const i1 = Math.min(values.length - 1, i0 + 1);
+      const frac = pos - i0;
+      const v = values[i0] + (values[i1] - values[i0]) * frac;
+      out.push(clamp((v - minVal) / denom, -0.25, 1.25));
+    }
+    return out;
+  }
+
+  function pearsonRef(a, b) {
+    const n = Math.min(a.length, b.length);
+    if (!n) return 0;
+    let ma = 0;
+    let mb = 0;
+    for (let i = 0; i < n; i += 1) { ma += a[i]; mb += b[i]; }
+    ma /= n;
+    mb /= n;
+    let sxy = 0;
+    let sxx = 0;
+    let syy = 0;
+    for (let i = 0; i < n; i += 1) {
+      const da = a[i] - ma;
+      const db = b[i] - mb;
+      sxy += da * db;
+      sxx += da * da;
+      syy += db * db;
+    }
+    if (sxx < 1e-9 || syy < 1e-9) return 0;
+    return sxy / Math.sqrt(sxx * syy);
+  }
+
+  function isValidReferenceProfile(profile) {
+    return Boolean(
+      profile
+      && Number(profile.v) === 1
+      && REF_CHANNEL_BY_KEY[profile.channel]
+      && Array.isArray(profile.template)
+      && profile.template.length === REF_TEMPLATE_LEN
+      && profile.template.every((v) => Number.isFinite(Number(v)) && Number(v) >= -1 && Number(v) <= 2)
+      && Array.isArray(profile.range)
+      && profile.range.length === 2
+      && Number.isFinite(Number(profile.range[0]))
+      && Number.isFinite(Number(profile.range[1]))
+      && Number(profile.range[1]) > Number(profile.range[0]),
+    );
+  }
+
+  function buildReferenceResult(samples, opts = {}) {
+    const totalFrames = samples.length;
+    const durationMs = opts.durationMs != null
+      ? opts.durationMs
+      : (totalFrames ? samples[totalFrames - 1].tMs : 0);
+    const empty = {
+      status: 'failed',
+      reason: 'В видео-эталоне нет кадров для анализа',
+      count: 0,
+      type: 'reference',
+      typeLabel: opts.label || 'Видео-эталон',
+      confidence: 0.05,
+      coverage: 0,
+      poseCoverage: 0,
+      meanVisibility: 0,
+      totalFrames,
+      poseFrames: 0,
+      validFrames: 0,
+      reps: [],
+      warnings: [],
+      features: null,
+      profile: null,
+    };
+    if (!totalFrames) return empty;
+
+    let poseFrames = 0;
+    let visSum = 0;
+    for (const s of samples) {
+      if (s.pose) poseFrames += 1;
+      visSum += clamp(s.vis || 0, 0, 1);
+    }
+    const poseCoverage = poseFrames / totalFrames;
+    const meanVis = visSum / totalFrames;
+
+    let best = null;
+    for (const ch of REF_CHANNELS) {
+      const dense = densifyRefSeries(samples, ch.key);
+      if (!dense) continue;
+      const channelCoverage = dense.validCount / totalFrames;
+      if (channelCoverage < 0.3) continue;
+      const rr = refRobustRange(dense.smooth);
+      if (!(rr.range >= ch.threshold)) continue;
+      const score = rr.range / ch.threshold;
+      if (!best || score > best.score) best = { ch, dense, rr, channelCoverage, score };
+    }
+
+    const warnings = [];
+    if (opts.truncated && opts.maxSeconds) {
+      warnings.push(`Видео длиннее ${opts.maxSeconds} с — проверены первые ${opts.maxSeconds} с.`);
+    }
+
+    if (!best) {
+      warnings.push('На видео-эталоне не видно повторяемого движения: снимайте человека целиком в кадре, крупнее и при хорошем свете.');
+      if (poseCoverage < 0.2) warnings.unshift('Человек плохо распознаётся в видео-эталоне.');
+      return {
+        ...empty,
+        reason: poseCoverage < 0.2 ? 'Человек не распознан в видео-эталоне' : 'Не удалось разобрать движение на видео-эталоне',
+        poseCoverage: round2(poseCoverage),
+        meanVisibility: round2(meanVis),
+        poseFrames,
+        warnings,
+      };
+    }
+
+    const { ch, dense, rr, channelCoverage } = best;
+    const lowT = rr.lo + rr.range * 0.32;
+    const highT = rr.lo + rr.range * 0.68;
+    const cycles = scanRefCycles(dense.smooth, dense.times, {
+      lowT, highT, minLowMs: 70, minIntervalMs: 220,
+    });
+    let template;
+    let reps = 0;
+    let repTimes = [];
+    if (cycles.length) {
+      reps = cycles.length;
+      repTimes = cycles.map((c) => round2(dense.times[c.endIdx] / 1000));
+      const mats = cycles.map((c) => resampleRefSegment(dense.smooth, c.startIdx, c.endIdx, REF_TEMPLATE_LEN, rr.lo, rr.hi));
+      template = [];
+      for (let k = 0; k < REF_TEMPLATE_LEN; k += 1) {
+        const vals = mats.map((m) => m[k]).sort((a, b) => a - b);
+        template.push(round3(refQuantile(vals, 0.5)));
+      }
+    } else {
+      // В эталоне нет полного цикла (учитель показал только одну фазу):
+      // зеркалим переход между экстремумами в полный цикл «верх → низ → верх».
+      let minIdx = 0;
+      let maxIdx = 0;
+      for (let i = 1; i < dense.smooth.length; i += 1) {
+        if (dense.smooth[i] < dense.smooth[minIdx]) minIdx = i;
+        if (dense.smooth[i] > dense.smooth[maxIdx]) maxIdx = i;
+      }
+      const halfLen = REF_TEMPLATE_LEN / 2 + 1;
+      const half = minIdx < maxIdx
+        ? resampleRefSegment(dense.smooth, minIdx, maxIdx, halfLen, rr.lo, rr.hi).reverse()
+        : resampleRefSegment(dense.smooth, maxIdx, minIdx, halfLen, rr.lo, rr.hi);
+      template = half.concat(half.slice(1, REF_TEMPLATE_LEN - halfLen + 1).reverse());
+    }
+
+    let confidence = 0.2 + channelCoverage * 0.4 + poseCoverage * 0.15
+      + clamp(meanVis, 0, 1) * 0.2 + (reps > 0 ? 0.05 : 0.02);
+    if (reps === 0) confidence = Math.min(confidence, 0.6);
+    if (channelCoverage < 0.5) confidence = Math.min(confidence, 0.55);
+    confidence = round2(clamp(confidence, 0.05, 0.95));
+
+    if (poseCoverage < 0.2) warnings.push('Человек плохо распознаётся в видео-эталоне.');
+    if (reps === 0) warnings.push('В эталоне не видно полного повтора — ИИ будет сверять отдельные фазы движения.');
+    if (confidence < 0.5) warnings.push('Невысокая уверенность эталона — проверяйте результат ученика внимательнее.');
+
+    const profile = {
+      v: 1,
+      channel: ch.key,
+      channelLabel: ch.label,
+      threshold: ch.threshold,
+      range: [round2(rr.lo), round2(rr.hi)],
+      template: template.map(round3),
+      reps,
+      confidence,
+      samples: totalFrames,
+      durationMs: Math.round(durationMs),
+      coverage: round2(channelCoverage),
+    };
+
+    return {
+      status: 'ok',
+      reason: null,
+      count: reps,
+      type: 'reference',
+      typeLabel: opts.label || 'Видео-эталон',
+      confidence,
+      coverage: round2(channelCoverage),
+      poseCoverage: round2(poseCoverage),
+      meanVisibility: round2(meanVis),
+      totalFrames,
+      poseFrames,
+      validFrames: Math.round(channelCoverage * totalFrames),
+      reps: repTimes,
+      warnings,
+      features: { channel: ch.key, channelLabel: ch.label, range: [round2(rr.lo), round2(rr.hi)], reps },
+      profile,
+    };
+  }
+
+  class ReferenceProfileBuilder {
+    constructor() {
+      this.tracker = new RefFeatureTracker();
+      this.samples = [];
+      this.lastTimestampMs = -Infinity;
+      this._result = null;
+    }
+
+    get count() {
+      return this._result ? this._result.count : 0;
+    }
+
+    addFrame(frame = {}) {
+      const tMs = Number.isFinite(frame.tMs) ? frame.tMs : Number(frame.t) * 1000;
+      if (!Number.isFinite(tMs)) return false;
+      const safeT = Math.max(tMs, this.lastTimestampMs + 1);
+      this.lastTimestampMs = safeT;
+      const feat = this.tracker.compute(frame);
+      this.samples.push({ tMs: safeT, values: feat.values, vis: feat.vis, pose: feat.pose });
+      return Boolean(feat.values);
+    }
+
+    finish(opts = {}) {
+      const result = buildReferenceResult(this.samples, opts);
+      this._result = result;
+      return result;
+    }
+  }
+
+  class ReferenceRepCounter {
+    constructor(profile) {
+      if (!isValidReferenceProfile(profile)) throw new Error('Invalid reference profile');
+      this.profile = profile;
+      this.channel = REF_CHANNEL_BY_KEY[profile.channel];
+      this.tracker = new RefFeatureTracker();
+      this.samples = [];
+      this.totalFrames = 0;
+      this.poseFrames = 0;
+      this.validFrames = 0;
+      this.visSum = 0;
+      this.scaleSum = 0;
+      this.scaleFrames = 0;
+      this.lastTimestampMs = -Infinity;
+      this._result = null;
+    }
+
+    get count() {
+      return this._result ? this._result.count : 0;
+    }
+
+    addFrame(frame = {}) {
+      this.totalFrames += 1;
+      const tMs = Number.isFinite(frame.tMs) ? frame.tMs : Number(frame.t) * 1000;
+      if (!Number.isFinite(tMs)) return false;
+      const safeT = Math.max(tMs, this.lastTimestampMs + 1);
+      this.lastTimestampMs = safeT;
+
+      const normPts = toPoints(frame.landmarks, frame.aspect);
+      if (normPts) {
+        if (basicPoseVisible(normPts)) this.poseFrames += 1;
+        const nShoulder = midpoint(normPts, LM.L_SHOULDER, LM.R_SHOULDER);
+        const nHip = midpoint(normPts, LM.L_HIP, LM.R_HIP);
+        if (nShoulder && nHip) {
+          const torsoNorm = dist3(nShoulder, nHip);
+          if (torsoNorm > 1e-4 && torsoNorm < 1.5) {
+            this.scaleSum += torsoNorm;
+            this.scaleFrames += 1;
+          }
+        }
+      }
+      const feat = normPts ? this.tracker.compute(frame) : { values: null, vis: 0, pose: false };
+      this.samples.push({ tMs: safeT, values: feat.values, vis: feat.vis, pose: feat.pose });
+      const value = feat.values ? feat.values[this.profile.channel] : null;
+      if (!Number.isFinite(value)) return false;
+      this.validFrames += 1;
+      this.visSum += clamp(feat.vis, 0, 1);
+      return true;
+    }
+
+    finish(opts = {}) {
+      const total = this.totalFrames;
+      const coverage = total ? this.validFrames / total : 0;
+      const poseCoverage = total ? this.poseFrames / total : 0;
+      const meanVisibility = this.validFrames ? this.visSum / this.validFrames : 0;
+      const personScale = this.scaleFrames ? this.scaleSum / this.scaleFrames : null;
+      const ch = this.channel;
+      const profile = this.profile;
+      const template = profile.template.map(Number);
+      const refRange = Math.max(1e-6, Number(profile.range[1]) - Number(profile.range[0]));
+      const refConf = profile.confidence != null && Number.isFinite(Number(profile.confidence))
+        ? clamp(Number(profile.confidence), 0, 1) : 0.7;
+      const warnings = [];
+      if (opts.truncated && opts.maxSeconds) {
+        warnings.push(`Видео длиннее ${opts.maxSeconds} с — проверены первые ${opts.maxSeconds} с.`);
+      }
+
+      const dense = coverage >= 0.15 ? densifyRefSeries(this.samples, profile.channel) : null;
+      let rr = null;
+      let amplitudeRatio = null;
+      let ampOk = false;
+      const minAmp = Math.max(ch.threshold * 0.8, refRange * 0.35);
+      if (dense) {
+        rr = refRobustRange(dense.smooth);
+        amplitudeRatio = rr.range / refRange;
+        ampOk = rr.range >= minAmp;
+      }
+
+      let count = 0;
+      let simMean = null;
+      let rejected = 0;
+      let candidate = 0;
+      const reps = [];
+      if (dense && ampOk) {
+        const lowT = rr.lo + rr.range * 0.32;
+        const highT = rr.lo + rr.range * 0.68;
+        const cycles = scanRefCycles(dense.smooth, dense.times, {
+          lowT, highT, minLowMs: 80, minIntervalMs: 260,
+        });
+        candidate = cycles.length;
+        const sims = [];
+        for (const c of cycles) {
+          const seg = resampleRefSegment(dense.smooth, c.startIdx, c.endIdx, REF_TEMPLATE_LEN, rr.lo, rr.hi);
+          const sim = pearsonRef(seg, template);
+          sims.push(sim);
+          if (sim >= 0.55) {
+            count += 1;
+            reps.push(round2(dense.times[c.endIdx] / 1000));
+          } else {
+            rejected += 1;
+          }
+        }
+        if (sims.length) simMean = sims.reduce((a, b) => a + b, 0) / sims.length;
+      }
+
+      const rhythmCv = repRhythmCv(reps);
+      let confidence = clamp(0.2 + coverage * 0.45 + meanVisibility * 0.2 + (count > 0 ? 0.05 : 0), 0, 0.95);
+      if (personScale != null && personScale < 0.14) {
+        confidence *= clamp(0.6 + (personScale / 0.14) * 0.4, 0.6, 1);
+      }
+      if (count >= 3 && rhythmCv != null) {
+        confidence *= clamp(1.12 - rhythmCv * 0.65, 0.55, 1);
+      }
+      if (simMean != null) {
+        confidence *= clamp(0.62 + (simMean - 0.5) * 0.75, 0.55, 1.04);
+      }
+      confidence *= 0.8 + refConf * 0.2;
+      if (count === 0) confidence = Math.min(confidence, 0.35);
+      if (coverage < 0.35) confidence = Math.min(confidence, 0.45);
+      confidence = round2(clamp(confidence, 0.05, 0.95));
+
+      let status = 'failed';
+      let reason = null;
+      if (count > 0 && coverage >= 0.2) {
+        status = 'ok';
+      } else if (!dense || coverage < 0.2) {
+        reason = poseCoverage < 0.2 ? 'Человек не распознан в кадре' : 'Поза не подходит под упражнение-эталон';
+      } else if (!ampOk) {
+        const moved = rr && rr.range >= ch.threshold * 0.8;
+        reason = moved ? 'Амплитуда движения меньше, чем в эталоне' : 'Движение не совпадает с видео-эталоном';
+      } else if (candidate === 0) {
+        reason = 'ИИ не нашёл ни одного полного повтора';
+      } else if (count === 0) {
+        reason = 'Движение не совпадает с видео-эталоном';
+      } else {
+        reason = 'ИИ не нашёл полных повторов';
+      }
+
+      if (poseCoverage < 0.2) {
+        warnings.push('Человек плохо распознаётся в кадре.');
+      } else if (coverage < 0.35) {
+        warnings.push('Поза не подходит под упражнение-эталон — проверьте, что видно всё тело и выбрано нужное упражнение.');
+      }
+      if (dense && !ampOk && count === 0) {
+        warnings.push('Движение в кадре не похоже на эталон или меньше по амплитуде.');
+      }
+      if (count === 0) warnings.push('ИИ не нашёл ни одного полного повтора.');
+      if (rejected > 0 && count > 0) {
+        warnings.push(`Часть повторов не совпала с эталоном (${rejected}) — проверьте результат вручную.`);
+      }
+      if (refConf < 0.5) warnings.push('Невысокая уверенность видео-эталона — проверьте результат вручную.');
+      if (count > 0 && confidence < 0.5) warnings.push('Низкая уверенность — проверьте результат вручную.');
+
+      const result = {
+        status,
+        reason,
+        count,
+        type: 'reference',
+        typeLabel: opts.label || 'по эталону',
+        confidence,
+        coverage: round2(coverage),
+        poseCoverage: round2(poseCoverage),
+        meanVisibility: round2(meanVisibility),
+        personScale: personScale == null ? null : round2(personScale),
+        rhythmCv: rhythmCv == null ? null : round2(rhythmCv),
+        totalFrames: total,
+        poseFrames: this.poseFrames,
+        validFrames: this.validFrames,
+        reps,
+        warnings,
+        features: {
+          channel: profile.channel,
+          channelLabel: ch.label,
+          correlation: simMean == null ? null : round2(simMean),
+          amplitudeRatio: amplitudeRatio == null ? null : round2(amplitudeRatio),
+          candidates: candidate,
+          rejected,
+        },
+      };
+      this._result = result;
+      return result;
+    }
+  }
+
+  function analyzeReferenceSequence(frames, opts = {}) {
+    const builder = new ReferenceProfileBuilder();
+    for (const frame of frames || []) builder.addFrame(frame);
+    return builder.finish(opts);
+  }
+
+  function analyzeWithReference(frames, profile, opts = {}) {
+    const counter = new ReferenceRepCounter(profile);
+    for (const frame of frames || []) counter.addFrame(frame);
+    return counter.finish(opts);
+  }
+
   class PoseRepCounter {
     constructor(type) {
       if (!TYPE_LABELS[type]) throw new Error(`Unsupported exercise type: ${type}`);
@@ -677,5 +1301,10 @@
     detectExerciseType,
     PoseRepCounter,
     analyzePoseSequence,
+    ReferenceProfileBuilder,
+    ReferenceRepCounter,
+    isValidReferenceProfile,
+    analyzeReferenceSequence,
+    analyzeWithReference,
   };
 });

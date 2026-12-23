@@ -43,6 +43,12 @@ const API = {
   teacherDeleteStudent: (id) => apiRequest(`/api/teacher/students/${id}`, { method: 'DELETE' }),
   teacherTask: (date) => apiRequest(`/api/teacher/task?date=${encodeURIComponent(date)}`),
   teacherTaskSave: (body) => apiJson('/api/teacher/task', 'PUT', body),
+  teacherTaskRefUpload: (id, file) => {
+    const fd = new FormData();
+    fd.append('video', file);
+    return apiRequest(`/api/teacher/task-exercises/${id}/reference`, { method: 'POST', body: fd });
+  },
+  teacherTaskRefProfile: (id, body) => apiJson(`/api/teacher/task-exercises/${id}/reference-profile`, 'POST', body),
   teacherTasks: () => apiRequest('/api/teacher/tasks'),
   teacherReview: () => apiRequest('/api/teacher/review'),
   teacherReviewSubmit: (id, body) => apiJson(`/api/teacher/review/${id}`, 'POST', body),

@@ -179,6 +179,16 @@ document.addEventListener('submit', async (event) => {
 
 document.addEventListener('change', async (event) => {
   const el = event.target;
+  if (el.matches('input[type="file"][data-ref-input]') && state.user && state.user.role === 'teacher') {
+    Teacher.onRefFileChange(el);
+    return;
+  }
+  if (el.matches('[data-custom-mode]') && state.user && state.user.role === 'teacher') {
+    const row = el.closest('[data-custom-row]');
+    const ref = row ? row.querySelector('[data-custom-ref]') : null;
+    if (ref) ref.classList.toggle('hidden', el.value === 'off');
+    return;
+  }
   if (el.matches('input[type="file"][name="video"]') && state.user && state.user.role === 'student') {
     Student.previewVideo(el);
     return;

@@ -133,13 +133,51 @@ const Student = {
       icon: ex.icon || 'dumbbell',
       norm: ex.norm,
     };
+    // Свои упражнения: ИИ работает по видео-эталону учителя или отключён.
+    const isCustom = !ex.builtin;
+    const aiEnabled = ex.aiEnabled !== false;
+    const hasRefProfile = Boolean(
+      ex.aiProfile
+      && typeof RepCounter !== 'undefined'
+      && typeof RepCounter.isValidReferenceProfile === 'function'
+      && RepCounter.isValidReferenceProfile(ex.aiProfile),
+    );
+    let aiMode = 'builtin';
+    let exerciseType = typeof RepCounter !== 'undefined' ? RepCounter.detectExerciseType(meta) : null;
+    if (isCustom) {
+      if (!aiEnabled) {
+        aiMode = 'off';
+        exerciseType = null;
+      } else if (!hasRefProfile) {
+        aiMode = 'unready';
+        exerciseType = null;
+      } else {
+        aiMode = 'reference';
+        exerciseType = 'reference';
+      }
+    }
     this._aiResult = null;
     this._uploadMeta = {
       ...meta,
-      exerciseType: typeof RepCounter !== 'undefined'
-        ? RepCounter.detectExerciseType(meta)
-        : null,
+      isCustom,
+      aiMode,
+      aiProfile: aiMode === 'reference' ? ex.aiProfile : null,
+      refVideoUrl: ex.refVideoUrl || null,
+      exerciseType,
     };
+    const aiNote = aiMode === 'off'
+      ? `<p class="field-hint field-hint--ai">${icon('info')} <span>ИИ-подсчёт для этого упражнения отключён учителем — введите результат вручную.</span></p>`
+      : aiMode === 'unready'
+        ? `<p class="field-hint field-hint--ai">${icon('info')} <span>Учитель ещё не настроил ИИ для этого упражнения — введите результат вручную.</span></p>`
+        : aiMode === 'reference'
+          ? `<p class="field-hint field-hint--ai">${icon('sparkles')} <span>ИИ сверит ваше видео с эталоном учителя и посчитает повторы.</span></p>`
+          : '';
+    const refVideoBlock = this._uploadMeta.refVideoUrl
+      ? `<details class="ref-video">
+          <summary>${icon('video')} <span>Видео-эталон от учителя — как выполнять</span></summary>
+          <video controls preload="metadata" playsinline src="${esc(this._uploadMeta.refVideoUrl)}"></video>
+        </details>`
+      : '';
     UI.openModal(`
       <div class="modal-head">
         <div>
@@ -149,6 +187,8 @@ const Student = {
         <button class="icon-btn" data-action="modal-close-btn" aria-label="Закрыть">${icon('x')}</button>
       </div>
       <div class="norm-banner">${icon(meta.icon)} <span>Норма учителя: <strong>${UI.normText(meta.norm, meta.unit)}</strong></span></div>
+      ${refVideoBlock}
+      ${aiNote}
       <form class="stack" data-form="upload" data-exercise="${esc(exercise)}">
         <input type="hidden" name="aiStatus" data-ai-field="aiStatus" value="">
         <input type="hidden" name="aiExercise" data-ai-field="aiExercise" value="">
@@ -209,14 +249,15 @@ const Student = {
 
     const meta = this._uploadMeta || {};
     const type = meta.exerciseType || null;
+    const aiActive = this.uploadAiActive();
     UI.setUploadPreviewUrl(URL.createObjectURL(file));
     box.classList.remove('hidden');
     box.innerHTML = `
-      <div class="pose-stage" id="pose-stage" data-state="${type ? 'analyzing' : 'idle'}">
+      <div class="pose-stage" id="pose-stage" data-state="${aiActive ? 'analyzing' : 'idle'}">
         <video class="upload-preview__video" id="upload-video" src="${UI.getUploadPreviewUrl()}" controls playsinline muted preload="auto"></video>
         <canvas class="pose-canvas" id="pose-canvas" aria-hidden="true"></canvas>
         <div class="pose-badge hidden" id="pose-badge">
-          <span class="pose-badge__label">${esc(type && RepCounter.TYPE_LABELS[type] ? RepCounter.TYPE_LABELS[type] : meta.label || 'Упражнение')}</span>
+          <span class="pose-badge__label">${esc(type && typeof RepCounter !== 'undefined' && RepCounter.TYPE_LABELS[type] ? RepCounter.TYPE_LABELS[type] : meta.label || 'Упражнение')}</span>
           <strong class="pose-badge__count" id="pose-count">× 0</strong>
         </div>
         <div class="pose-progress hidden" id="pose-progress"><span id="pose-progress-bar"></span></div>
@@ -241,15 +282,37 @@ const Student = {
     this.startAnalysis({ video, canvas });
   },
 
+  uploadAiActive() {
+    const meta = this._uploadMeta || {};
+    if (meta.aiMode === 'off' || meta.aiMode === 'unready') return false;
+    return Boolean(meta.exerciseType) && typeof PoseEngine !== 'undefined' && typeof RepCounter !== 'undefined';
+  },
+
   async startAnalysis({ video, canvas }) {
     const meta = this._uploadMeta || {};
     const form = document.querySelector('form[data-form="upload"]');
     const type = meta.exerciseType || null;
     if (!form || !video || !canvas) return;
+    if (meta.aiMode === 'off' || meta.aiMode === 'unready') {
+      this.applyAiResult({
+        status: 'skipped',
+        exercise: null,
+        exerciseLabel: meta.label || null,
+        count: null,
+        confidence: null,
+        reason: meta.aiMode === 'off'
+          ? 'ИИ-подсчёт отключён учителем — введите результат вручную'
+          : 'Учитель ещё не загрузил видео-эталон — введите результат вручную',
+        warnings: [],
+        model: 'pose_landmarker_lite',
+        durationMs: 0,
+      });
+      return;
+    }
     if (!type || typeof PoseEngine === 'undefined' || typeof RepCounter === 'undefined') {
       this.applyAiResult({
         status: 'skipped',
-        exercise: type || null,
+        exercise: meta.aiMode === 'reference' ? 'reference' : (type || null),
         exerciseLabel: meta.label || null,
         count: null,
         confidence: null,
@@ -296,6 +359,7 @@ const Student = {
         canvas,
         exerciseType: type,
         exerciseLabel: meta.label,
+        referenceProfile: meta.aiMode === 'reference' ? meta.aiProfile : null,
         token,
         onStage: (stageName) => {
           if (!isCurrent() || !statusEl) return;
@@ -414,10 +478,11 @@ const Student = {
       const conf = result.confidence != null
         ? ` · уверенность ${Math.round(result.confidence * 100)}%`
         : '';
+      const byReference = result.exercise === 'reference';
       if (resultBox) {
         resultBox.className = 'ai-result ai-result--ok';
         resultBox.innerHTML = `
-          <div class="ai-result__head">${icon('sparkles')} <span>ИИ насчитал <strong>${result.count}</strong> ${UI.plural(result.count, ['повтор', 'повтора', 'повторов'])}${conf}</span></div>
+          <div class="ai-result__head">${icon('sparkles')} <span>ИИ насчитал${byReference ? ' по эталону учителя' : ''} <strong>${result.count}</strong> ${UI.plural(result.count, ['повтор', 'повтора', 'повторов'])}${conf}</span></div>
           ${warningsHtml}
           <p class="ai-result__hint">Число подставлено в поле результата — проверь и исправь, если ИИ ошибся. Учитель всё равно проверит видео.</p>`;
       }
@@ -434,7 +499,9 @@ const Student = {
       }
       const rawReason = String(result.reason || (skipped ? 'анализ не выполнялся' : 'не удалось распознать повторы'))
         .replace(/[.!]+$/, '');
-      const reason = rawReason ? rawReason.charAt(0).toLowerCase() + rawReason.slice(1) : rawReason;
+      const reason = rawReason
+        ? (/^[A-ZА-ЯЁ]{2}/.test(rawReason) ? rawReason : rawReason.charAt(0).toLowerCase() + rawReason.slice(1))
+        : rawReason;
       const manualHint = /вручную/i.test(reason) ? '' : ' Введите результат вручную.';
       if (resultBox) {
         resultBox.className = `ai-result ${skipped ? 'ai-result--neutral' : 'ai-result--warn'}`;

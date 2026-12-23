@@ -279,13 +279,41 @@
         exerciseLabel,
         token,
         maxSeconds = MAX_ANALYSIS_SECONDS,
+        reference = false,
+        referenceProfile = null,
         onStage,
         onProgress,
         onCount,
       } = options;
 
       const RC = root.RepCounter;
-      if (!RC || !RC.TYPE_LABELS[exerciseType]) {
+      const useReferenceProfile = !reference && referenceProfile != null;
+      const exType = reference ? null : (useReferenceProfile ? 'reference' : exerciseType);
+      const baseLabel = reference
+        ? (exerciseLabel || 'Видео-эталон')
+        : (useReferenceProfile
+          ? (exerciseLabel || 'По видео-эталону')
+          : ((RC && RC.TYPE_LABELS[exerciseType]) || exerciseLabel || null));
+      const cancelReason = reference ? 'Разбор эталона отменён' : 'Анализ отменён учеником';
+
+      if (reference) {
+        if (!RC || typeof RC.ReferenceProfileBuilder !== 'function') {
+          return emptyResult('skipped', {
+            exerciseLabel: baseLabel,
+            reason: 'ИИ-разбор видео-эталона недоступен в этом браузере',
+          });
+        }
+      } else if (useReferenceProfile) {
+        if (!RC || typeof RC.ReferenceRepCounter !== 'function'
+          || typeof RC.isValidReferenceProfile !== 'function'
+          || !RC.isValidReferenceProfile(referenceProfile)) {
+          return emptyResult('skipped', {
+            exercise: 'reference',
+            exerciseLabel: baseLabel,
+            reason: 'Видео-эталон учителя не распознан — введите результат вручную',
+          });
+        }
+      } else if (!RC || !RC.TYPE_LABELS[exerciseType]) {
         return emptyResult('skipped', {
           exerciseLabel: exerciseLabel || null,
           reason: 'Для этого упражнения ИИ-подсчёт не предусмотрен',
@@ -293,8 +321,8 @@
       }
       if (!video || !canvas) {
         return emptyResult('failed', {
-          exercise: exerciseType,
-          exerciseLabel: RC.TYPE_LABELS[exerciseType],
+          exercise: exType,
+          exerciseLabel: baseLabel,
           reason: 'Не удалось подготовить видео к анализу',
         });
       }
@@ -305,17 +333,19 @@
         info = await this.getLandmarker(false);
       } catch (err) {
         return emptyResult('failed', {
-          exercise: exerciseType,
-          exerciseLabel: RC.TYPE_LABELS[exerciseType],
-          reason: 'Не удалось запустить ИИ-анализ',
-          warnings: ['ИИ-модель не загрузилась. Введите результат вручную.'],
+          exercise: exType,
+          exerciseLabel: baseLabel,
+          reason: reference ? 'Не удалось запустить ИИ-разбор эталона' : 'Не удалось запустить ИИ-анализ',
+          warnings: [reference
+            ? 'ИИ-модель не загрузилась. Попробуйте ещё раз или отключите ИИ-подсчёт.'
+            : 'ИИ-модель не загрузилась. Введите результат вручную.'],
         });
       }
       if (token && token.cancelled) {
         return emptyResult('skipped', {
-          exercise: exerciseType,
-          exerciseLabel: RC.TYPE_LABELS[exerciseType],
-          reason: 'Анализ отменён учеником',
+          exercise: exType,
+          exerciseLabel: baseLabel,
+          reason: cancelReason,
         });
       }
 
@@ -324,6 +354,7 @@
         : undefined);
       const runOnce = (engineInfo, pass, progressFn) => this._run({
         video, canvas, exerciseType, exerciseLabel, token, maxSeconds, onStage, onCount,
+        reference, referenceProfile,
         onProgress: progressFn,
         lib: engineInfo.lib,
         landmarker: engineInfo.landmarker,
@@ -337,8 +368,8 @@
       } catch (err) {
         if (err && err.code === 'video') {
           return emptyResult('failed', {
-            exercise: exerciseType,
-            exerciseLabel: RC.TYPE_LABELS[exerciseType],
+            exercise: exType,
+            exerciseLabel: baseLabel,
             reason: 'Не удалось прочитать видео',
             warnings: ['Формат видео не поддерживается браузером или файл повреждён.'],
           });
@@ -351,9 +382,9 @@
             info = await this.getLandmarker(true);
             if (token && token.cancelled) {
               return emptyResult('skipped', {
-                exercise: exerciseType,
-                exerciseLabel: RC.TYPE_LABELS[exerciseType],
-                reason: 'Анализ отменён учеником',
+                exercise: exType,
+                exerciseLabel: baseLabel,
+                reason: cancelReason,
               });
             }
             result = await runOnce(info, { mode: 'full' }, rangeProgress(0, 0.5));
@@ -367,10 +398,12 @@
         }
         if (!result) {
           return emptyResult('failed', {
-            exercise: exerciseType,
-            exerciseLabel: RC.TYPE_LABELS[exerciseType],
+            exercise: exType,
+            exerciseLabel: baseLabel,
             reason: 'Сбой ИИ-анализа',
-            warnings: ['Не получилось обработать видео. Введите результат вручную.'],
+            warnings: [reference
+              ? 'Не получилось разобрать видео-эталон. Загрузите другое видео или отключите ИИ-подсчёт.'
+              : 'Не получилось обработать видео. Введите результат вручную.'],
           });
         }
       }
@@ -394,9 +427,9 @@
         const sensitiveInfo = await this.getLandmarker(info.delegate === 'CPU', true);
         if (token && token.cancelled) {
           return emptyResult('skipped', {
-            exercise: exerciseType,
-            exerciseLabel: RC.TYPE_LABELS[exerciseType],
-            reason: 'Анализ отменён учеником',
+            exercise: exType,
+            exerciseLabel: baseLabel,
+            reason: cancelReason,
           });
         }
         // Если первый проход нашёл, где стоит человек, вырезаем именно его
@@ -427,10 +460,15 @@
     async _run(options) {
       const {
         video, canvas, exerciseType, exerciseLabel, token, lib, landmarker, delegate,
-        maxSeconds, onStage, onProgress, onCount, pass,
+        maxSeconds, onStage, onProgress, onCount, pass, reference = false, referenceProfile = null,
       } = options;
       const RC = root.RepCounter;
-      const label = RC.TYPE_LABELS[exerciseType] || exerciseLabel || 'Упражнение';
+      const exType = reference ? null : (referenceProfile ? 'reference' : exerciseType);
+      const label = reference
+        ? (exerciseLabel || 'Видео-эталон')
+        : (referenceProfile
+          ? (exerciseLabel || 'По видео-эталону')
+          : (RC.TYPE_LABELS[exerciseType] || exerciseLabel || 'Упражнение'));
       const mode = pass && pass.mode === 'crop' ? 'crop' : 'full';
       const crop = mode === 'crop' && pass.crop
         ? {
@@ -493,7 +531,12 @@
       detCanvas.height = detH;
       const detCtx = detCanvas.getContext('2d');
 
-      const counter = new RC.PoseRepCounter(exerciseType);
+      // Счётчик кадров: обычное упражнение, разбор видео-эталона учителя или
+      // подсчёт ученика по готовому эталонному профилю.
+      let counter;
+      if (reference) counter = new RC.ReferenceProfileBuilder();
+      else if (referenceProfile) counter = new RC.ReferenceRepCounter(referenceProfile);
+      else counter = new RC.PoseRepCounter(exerciseType);
       video.pause();
       video.muted = true;
       video.loop = false;
@@ -617,9 +660,9 @@
       if (stopped === 'cancelled' || (token && token.cancelled)) {
         if (onStage) onStage('cancelled');
         return emptyResult('skipped', {
-          exercise: exerciseType,
+          exercise: exType,
           exerciseLabel: label,
-          reason: 'Анализ отменён учеником',
+          reason: reference ? 'Разбор эталона отменён' : 'Анализ отменён учеником',
           model: MODEL_NAME,
           delegate,
           durationMs,
@@ -629,7 +672,7 @@
         });
       }
 
-      const final = counter.finish({ truncated, maxSeconds });
+      const final = counter.finish({ truncated, maxSeconds, label });
       if (truncated) {
         const note = `Видео длиннее ${maxSeconds} с — проверены первые ${maxSeconds} с.`;
         if (!final.warnings.includes(note)) final.warnings.unshift(note);
@@ -639,7 +682,7 @@
 
       return {
         status: final.status,
-        exercise: exerciseType,
+        exercise: exType,
         exerciseLabel: final.typeLabel || label,
         count: final.count,
         confidence: final.confidence,
@@ -659,6 +702,9 @@
         mode,
         enhanced: filter !== 'none',
         bbox: computePoseBox(poseBoxes),
+        // Для разбора видео-эталона: профиль ИИ для учеников и признаки движения.
+        profile: final.profile || null,
+        features: final.features || null,
       };
     },
   };

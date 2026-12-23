@@ -4,6 +4,10 @@ const GIFT_EMOJIS = ['🎁', '🧢', '🧃', '📸', '🎵', '🎟️', '🎯', 
 
 const Teacher = {
   views: {},
+  // Выбранные, но ещё не сохранённые видео-эталоны своих упражнений и
+  // результаты их разбора ИИ (ключ — data-ref-key строки редактора).
+  _refState: new Map(),
+  _refSeq: 0,
 
   // -------------------------------------------------------------------------
   // Обзор
@@ -522,9 +526,18 @@ const Teacher = {
   async task() {
     const date = state.taskDate || localISODate();
     const [{ task }, { tasks }] = await Promise.all([API.teacherTask(date), API.teacherTasks()]);
+    // Перерисовка редактора начинает выбор видео-эталонов заново.
+    for (const st of this._refState.values()) {
+      if (st && st.token) st.token.cancelled = true;
+    }
+    this._refState = new Map();
     const customRows = task
       ? UI.taskExercises(task).filter((ex) => !ex.builtin).map((ex) => ({
           id: ex.id, label: ex.label, norm: ex.norm, unit: ex.unit,
+          aiEnabled: ex.aiEnabled !== false,
+          hasRefVideo: Boolean(ex.hasRefVideo),
+          aiProfile: ex.aiProfile || null,
+          refVideoUrl: ex.refVideoUrl || null,
         }))
       : [];
     return `
@@ -570,7 +583,7 @@ const Teacher = {
               <div class="custom-list" data-custom-rows>
                 ${this.customExerciseRows(customRows)}
               </div>
-              <p class="field-hint">Любое упражнение кроме базовых: отжимания, планка, прыжки на скакалке. Укажите название, норму и единицу измерения.</p>
+              <p class="field-hint">Любое упражнение кроме базовых: отжимания, планка, прыжки на скакалке. Для ИИ-подсчёта загрузите короткое видео-эталон — ИИ разберёт движение и будет считать такие же повторы у учеников. Без видео отключите ИИ: результат проверите вручную.</p>
               <datalist id="unit-options">
                 <option value="раз"></option>
                 <option value="м"></option>
@@ -616,7 +629,38 @@ const Teacher = {
   },
 
   customExerciseRow(row = {}) {
-    return `<div class="custom-row" data-custom-row data-custom-id="${row.id || ''}">
+    const key = `r${(this._refSeq += 1)}`;
+    const aiEnabled = row.aiEnabled !== false;
+    const profile = row.aiProfile || null;
+    const refUrl = row.id && row.hasRefVideo
+      ? (row.refVideoUrl || `/api/task-exercises/${row.id}/reference-video`)
+      : '';
+    const info = {
+      key,
+      refVideo: Boolean(row.hasRefVideo),
+      refOk: Boolean(row.hasRefVideo && profile),
+      refReps: profile ? Number(profile.reps) || 0 : 0,
+      refConf: profile && profile.confidence != null ? Math.round(Number(profile.confidence) * 100) : null,
+      refUrl,
+      copyFrom: row.copyFromId || null,
+      copyOk: Boolean(row.copyFromId && row.hasRefVideo && profile),
+      copyReps: profile ? Number(profile.reps) || 0 : 0,
+      copyConf: profile && profile.confidence != null ? Math.round(Number(profile.confidence) * 100) : null,
+    };
+    const attrs = [
+      `data-ref-key="${key}"`,
+      row.id ? `data-custom-id="${row.id}"` : '',
+      info.refVideo ? 'data-ref-video="1"' : '',
+      info.refOk ? 'data-ref-ok="1"' : '',
+      info.refReps ? `data-ref-reps="${info.refReps}"` : '',
+      info.refConf != null ? `data-ref-conf="${info.refConf}"` : '',
+      info.refUrl ? `data-ref-url="${esc(info.refUrl)}"` : '',
+      info.copyFrom ? `data-copy-from="${info.copyFrom}"` : '',
+      info.copyOk ? 'data-copy-ok="1"' : '',
+      info.copyReps ? `data-copy-reps="${info.copyReps}"` : '',
+      info.copyConf != null ? `data-copy-conf="${info.copyConf}"` : '',
+    ].filter(Boolean).join(' ');
+    return `<div class="custom-row" data-custom-row ${attrs}>
       <label class="field custom-row__name">
         <span>Упражнение</span>
         <input class="input" name="customName" required minlength="2" maxlength="60" value="${esc(row.label || '')}" placeholder="Например, Отжимания">
@@ -630,7 +674,159 @@ const Teacher = {
         <input class="input" name="customUnit" required maxlength="20" list="unit-options" value="${esc(row.unit || 'раз')}" placeholder="раз">
       </label>
       <button class="icon-btn icon-btn--danger custom-row__remove" type="button" data-action="task-remove-exercise" title="Убрать упражнение" aria-label="Убрать упражнение">${icon('trash')}</button>
+      <div class="custom-ai">
+        <label class="field custom-ai__mode">
+          <span>ИИ-подсчёт повторов</span>
+          <select class="input" data-custom-mode>
+            <option value="ref" ${aiEnabled ? 'selected' : ''}>По видео-эталону</option>
+            <option value="off" ${aiEnabled ? '' : 'selected'}>Отключён — ручная проверка</option>
+          </select>
+        </label>
+        <div class="custom-ai__ref ${aiEnabled ? '' : 'hidden'}" data-custom-ref>${this.customRefHtml(info)}</div>
+      </div>
     </div>`;
+  },
+
+  refSummary(result) {
+    const reps = Number(result.count) || 0;
+    const conf = result.confidence != null ? Math.round(Number(result.confidence) * 100) : null;
+    const parts = [reps > 0
+      ? `распознано ${reps} ${UI.plural(reps, ['повтор', 'повтора', 'повторов'])}`
+      : 'полный повтор не найден — ИИ сверит отдельные фазы движения'];
+    if (conf != null) parts.push(`уверенность ${conf}%`);
+    return parts.join(' · ');
+  },
+
+  customRefHtml(info) {
+    const state = this._refState.get(info.key) || null;
+    const conf = (c) => (c != null && Number.isFinite(Number(c)) ? ` · уверенность ${c}%` : '');
+    const fileInput = (label) => `<input class="input input--file" type="file" accept="video/*" data-ref-input aria-label="${esc(label)}">`;
+    const clearBtn = `<button class="btn btn--ghost btn--sm" type="button" data-action="task-ref-clear">${icon('x')} Убрать</button>`;
+    if (state && state.file) {
+      const name = esc(state.file.name);
+      const size = (state.file.size / 1024 / 1024).toFixed(1);
+      const fileLine = `<div class="custom-ai__file">${icon('video')} <span class="custom-ai__filename">${name} · ${size} МБ</span> ${clearBtn}</div>`;
+      if (state.status === 'analyzing') {
+        const pct = Math.round((state.progress || 0) * 100);
+        return `<div class="custom-ai__status"><span class="spinner spinner--sm"></span> <span data-custom-ref-status>Разбираем видео-эталон… ${pct}%</span></div>${fileLine}`;
+      }
+      if (state.status === 'done' && state.result) {
+        const warnings = Array.isArray(state.result.warnings) && state.result.warnings.length
+          ? `<ul class="custom-ai__warnings">${state.result.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>`
+          : '';
+        return `<div class="custom-ai__status custom-ai__status--ok">${icon('check')} <span data-custom-ref-status>ИИ разобрал эталон: ${esc(this.refSummary(state.result))}.</span></div>
+          ${warnings}${fileLine}`;
+      }
+      const res = state.result || {};
+      const reason = res.reason || (Array.isArray(res.warnings) && res.warnings[0]) || 'не удалось разобрать движение';
+      return `<div class="custom-ai__status custom-ai__status--err">${icon('alert')} <span data-custom-ref-status>ИИ не смог разобрать видео: ${esc(reason)}. Загрузите другое видео или отключите ИИ-подсчёт.</span></div>${fileLine}`;
+    }
+    if (info.refOk) {
+      return `<div class="custom-ai__status custom-ai__status--ok">${icon('check')} <span>Видео-эталон загружено: ИИ распознал ${info.refReps} ${UI.plural(info.refReps, ['повтор', 'повтора', 'повторов'])}${conf(info.refConf)}.</span>
+          ${info.refUrl ? `<a class="custom-ai__link" href="${esc(info.refUrl)}" target="_blank" rel="noopener">${icon('play')} Смотреть</a>` : ''}</div>
+        <div class="custom-ai__file"><span class="muted small">Заменить видео-эталон:</span> ${fileInput('Заменить видео-эталон')}</div>`;
+    }
+    if (info.refVideo) {
+      return `<div class="custom-ai__status custom-ai__status--err">${icon('alert')} <span>Видео-эталон загружено, но ИИ не смог его разобрать. Загрузите другое видео или отключите ИИ-подсчёт.</span></div>
+        <div class="custom-ai__file">${fileInput('Загрузить другое видео-эталон')}</div>`;
+    }
+    if (info.copyFrom && info.copyOk) {
+      return `<div class="custom-ai__status">${icon('copy')} <span>Видео-эталон и настройки ИИ будут скопированы из вчерашнего задания (${info.copyReps} ${UI.plural(info.copyReps, ['повтор', 'повтора', 'повторов'])}${conf(info.copyConf)}).</span></div>
+        <div class="custom-ai__file"><span class="muted small">Заменить видео-эталон:</span> ${fileInput('Заменить видео-эталон')}</div>`;
+    }
+    return `<div class="custom-ai__file">${fileInput('Видео-эталон упражнения')}</div>
+      <p class="field-hint">Короткое видео (5–30 с), как выполнять упражнение: человек в кадре целиком. ИИ разберёт движение и будет считать такие же повторы у учеников.</p>`;
+  },
+
+  updateRowRef(row) {
+    if (!row) return;
+    const profileReps = Number(row.dataset.refReps || 0);
+    const profileConf = row.dataset.refConf ? Number(row.dataset.refConf) : null;
+    const info = {
+      key: row.dataset.refKey,
+      refVideo: row.dataset.refVideo === '1',
+      refOk: row.dataset.refOk === '1',
+      refReps: profileReps,
+      refConf: profileConf,
+      refUrl: row.dataset.refUrl || '',
+      copyFrom: row.dataset.copyFrom ? Number(row.dataset.copyFrom) : null,
+      copyOk: row.dataset.copyOk === '1',
+      copyReps: Number(row.dataset.copyReps || 0),
+      copyConf: row.dataset.copyConf ? Number(row.dataset.copyConf) : null,
+    };
+    const box = row.querySelector('[data-custom-ref]');
+    if (box) box.innerHTML = this.customRefHtml(info);
+  },
+
+  onRefFileChange(input) {
+    const row = input.closest('[data-custom-row]');
+    if (!row) return;
+    const key = row.dataset.refKey;
+    const file = input.files && input.files[0];
+    if (!file) return;
+    const prev = this._refState.get(key);
+    if (prev && prev.token) prev.token.cancelled = true;
+    const state = {
+      file, status: 'analyzing', progress: 0, result: null, token: { cancelled: false },
+    };
+    this._refState.set(key, state);
+    this.updateRowRef(row);
+    this.runRefAnalysis(row, state);
+  },
+
+  async runRefAnalysis(row, state) {
+    const url = URL.createObjectURL(state.file);
+    const video = document.createElement('video');
+    video.src = url;
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    const canvas = document.createElement('canvas');
+    try {
+      const result = await PoseEngine.analyzeVideo({
+        video,
+        canvas,
+        reference: true,
+        exerciseLabel: 'Видео-эталон',
+        token: state.token,
+        onProgress: ({ progress }) => {
+          if (state.token.cancelled) return;
+          state.progress = progress;
+          const statusEl = row.querySelector('[data-custom-ref-status]');
+          if (statusEl) {
+            statusEl.textContent = `Разбираем видео-эталон… ${Math.round(progress * 100)}%`;
+          } else {
+            this.updateRowRef(row);
+          }
+        },
+      });
+      if (state.token.cancelled) return;
+      if (result && result.status === 'ok' && result.profile) {
+        state.status = 'done';
+        state.result = result;
+      } else {
+        state.status = 'error';
+        state.result = result || { status: 'failed', reason: 'Сбой ИИ-анализа' };
+      }
+    } catch (err) {
+      if (state.token.cancelled) return;
+      state.status = 'error';
+      state.result = { status: 'failed', reason: 'Сбой ИИ-анализа' };
+    } finally {
+      URL.revokeObjectURL(url);
+      try { video.removeAttribute('src'); video.load(); } catch (err) { /* ignore */ }
+    }
+    if (state.token.cancelled) return;
+    this.updateRowRef(row);
+  },
+
+  clearRefInput(el) {
+    const row = el.closest('[data-custom-row]');
+    if (!row) return;
+    const st = this._refState.get(row.dataset.refKey);
+    if (st && st.token) st.token.cancelled = true;
+    this._refState.delete(row.dataset.refKey);
+    this.updateRowRef(row);
   },
 
   taskHistoryRow(t, activeDate) {
@@ -665,7 +861,12 @@ const Teacher = {
   removeCustomExercise(el) {
     const row = el.closest('[data-custom-row]');
     const list = row?.parentElement;
-    if (row) row.remove();
+    if (row) {
+      const st = this._refState.get(row.dataset.refKey);
+      if (st && st.token) st.token.cancelled = true;
+      this._refState.delete(row.dataset.refKey);
+      row.remove();
+    }
     if (list && !list.querySelector('[data-custom-row]')) {
       list.innerHTML = '<p class="custom-empty muted small" data-custom-empty>Пока нет своих упражнений — только подтягивания, приседания и бег.</p>';
     }
@@ -675,16 +876,52 @@ const Teacher = {
   async saveTask(form) {
     const date = form.dataset.date;
     const fd = new FormData(form);
-    const customExercises = [...form.querySelectorAll('[data-custom-row]')].map((row) => ({
-      id: row.dataset.customId ? Number(row.dataset.customId) : undefined,
-      name: row.querySelector('[name="customName"]')?.value.trim() || '',
-      norm: row.querySelector('[name="customNorm"]')?.value || '',
-      unit: row.querySelector('[name="customUnit"]')?.value.trim() || 'раз',
-    })).filter((ex) => ex.name && Number(ex.norm) > 0);
+    const rows = [...form.querySelectorAll('[data-custom-row]')];
+    const customExercises = [];
+    const pendingUploads = [];
+    for (const row of rows) {
+      const name = row.querySelector('[name="customName"]')?.value.trim() || '';
+      const norm = row.querySelector('[name="customNorm"]')?.value || '';
+      const unit = row.querySelector('[name="customUnit"]')?.value.trim() || 'раз';
+      if (!name || !(Number(norm) > 0)) continue;
+      const id = row.dataset.customId ? Number(row.dataset.customId) : undefined;
+      const mode = row.querySelector('[data-custom-mode]')?.value === 'off' ? 'off' : 'ref';
+      const key = row.dataset.refKey || '';
+      const state = this._refState.get(key) || null;
+      const copyFromId = row.dataset.copyFrom ? Number(row.dataset.copyFrom) : null;
+      const index = customExercises.length;
+      if (mode === 'ref') {
+        if (state && state.file) {
+          if (state.status === 'analyzing') {
+            toast(`Дождитесь окончания разбора видео-эталона для «${name}»`, 'info');
+            return;
+          }
+          if (state.status !== 'done' || !state.result || state.result.status !== 'ok' || !state.result.profile) {
+            toast(`ИИ не смог разобрать видео-эталон для «${name}». Загрузите другое видео или отключите ИИ-подсчёт.`, 'error');
+            return;
+          }
+        } else if (!((id && row.dataset.refOk === '1') || (copyFromId && row.dataset.copyOk === '1'))) {
+          toast(`Загрузите видео-эталон для «${name}» или отключите ИИ-подсчёт.`, 'error');
+          return;
+        }
+      }
+      customExercises.push({
+        id,
+        name,
+        norm,
+        unit,
+        aiEnabled: mode === 'ref',
+        copyFromId: copyFromId || undefined,
+      });
+      if (mode === 'ref' && state && state.file) {
+        pendingUploads.push({ index, name, file: state.file, result: state.result });
+      }
+    }
+
     const btn = form.querySelector('button[type="submit"]');
     setBusy(btn, true);
     try {
-      await API.teacherTaskSave({
+      const { task } = await API.teacherTaskSave({
         date,
         pullups: fd.get('pullups'),
         squats: fd.get('squats'),
@@ -692,8 +929,29 @@ const Teacher = {
         note: fd.get('note'),
         customExercises,
       });
-      toast('Задание сохранено', 'success');
-      UI.celebrate({ count: 40 });
+      const savedCustom = UI.taskExercises(task).filter((ex) => !ex.builtin);
+      let uploadError = null;
+      for (const up of pendingUploads) {
+        const saved = savedCustom[up.index] || savedCustom.find((ex) => ex.label === up.name);
+        if (!saved) continue;
+        try {
+          if (btn) btn.innerHTML = '<span class="spinner"></span><span>Загружаем видео-эталон…</span>';
+          await API.teacherTaskRefUpload(saved.id, up.file);
+          await API.teacherTaskRefProfile(saved.id, {
+            profile: up.result.profile,
+            count: up.result.count,
+            confidence: up.result.confidence,
+          });
+        } catch (err) {
+          uploadError = err;
+        }
+      }
+      if (uploadError) {
+        toast(`Задание сохранено, но видео-эталон не загрузилось: ${uploadError.message}`, 'error');
+      } else {
+        toast('Задание сохранено', 'success');
+        UI.celebrate({ count: 40 });
+      }
       await navigate('task');
     } finally {
       setBusy(btn, false);
@@ -709,9 +967,19 @@ const Teacher = {
     form.querySelector('[name="squats"]').value = task.squats;
     form.querySelector('[name="runM"]').value = task.run_m;
     form.querySelector('[name="note"]').value = task.note || '';
+    // Вчерашние свои упражнения переносятся вместе с видео-эталоном и
+    // профилем ИИ (сервер скопирует файл), чтобы не загружать видео заново.
     const customRows = UI.taskExercises(task).filter((ex) => !ex.builtin).map((ex) => ({
       id: null, label: ex.label, norm: ex.norm, unit: ex.unit,
+      aiEnabled: ex.aiEnabled !== false,
+      hasRefVideo: Boolean(ex.hasRefVideo),
+      aiProfile: ex.aiProfile || null,
+      copyFromId: ex.id,
     }));
+    for (const st of this._refState.values()) {
+      if (st && st.token) st.token.cancelled = true;
+    }
+    this._refState = new Map();
     const list = form.querySelector('[data-custom-rows]');
     if (list) list.innerHTML = this.customExerciseRows(customRows);
     toast('Вчерашние нормы подставлены', 'success');
@@ -749,15 +1017,18 @@ const Teacher = {
       : '';
     if (ai.status === 'ok') {
       const conf = ai.confidence != null ? Math.round(ai.confidence * 100) : null;
-      const typeLabel = ai.exercise && typeof RepCounter !== 'undefined' && RepCounter.TYPE_LABELS[ai.exercise]
-        ? RepCounter.TYPE_LABELS[ai.exercise] : null;
+      const byReference = ai.exercise === 'reference';
+      const typeLabel = byReference
+        ? 'По эталону учителя'
+        : (ai.exercise && typeof RepCounter !== 'undefined' && RepCounter.TYPE_LABELS[ai.exercise]
+          ? RepCounter.TYPE_LABELS[ai.exercise] : null);
       const studentDiff = item.result_value != null && Number(item.result_value) !== Number(ai.count)
         ? `<span class="review-ai__diff">Ученик указал: <strong>${esc(UI.normText(item.result_value, meta.unit))}</strong></span>`
         : '';
       return `<div class="review-ai review-ai--ok">
         <div class="review-ai__head">
           ${icon('sparkles')}
-          <span>ИИ насчитал <strong>${ai.count}</strong> ${UI.plural(ai.count, ['повтор', 'повтора', 'повторов'])}</span>
+          <span>ИИ насчитал${byReference ? ' по эталону учителя' : ''} <strong>${ai.count}</strong> ${UI.plural(ai.count, ['повтор', 'повтора', 'повторов'])}</span>
           ${conf != null ? `<span class="chip ${conf >= 70 ? 'chip--green' : 'chip--amber'}">уверенность ${conf}%</span>` : ''}
           ${typeLabel ? `<span class="chip chip--neutral">${esc(typeLabel)}</span>` : ''}
           ${studentDiff}
@@ -768,7 +1039,9 @@ const Teacher = {
     }
     const rawReason = String(ai.reason || (ai.status === 'failed' ? 'не удалось распознать повторы' : 'анализ не выполнялся'))
       .replace(/[.!]+$/, '');
-    const reason = rawReason ? rawReason.charAt(0).toLowerCase() + rawReason.slice(1) : rawReason;
+    const reason = rawReason
+      ? (/^[A-ZА-ЯЁ]{2}/.test(rawReason) ? rawReason : rawReason.charAt(0).toLowerCase() + rawReason.slice(1))
+      : rawReason;
     if (ai.status === 'failed') {
       return `<div class="review-ai review-ai--warn">
         <div class="review-ai__head">${icon('alert')} <span>ИИ не смог посчитать повторы: ${esc(reason)}${ai.confidence != null ? ` · уверенность ${Math.round(ai.confidence * 100)}%` : ''}</span></div>
@@ -809,6 +1082,10 @@ const Teacher = {
       ${item.hasVideo
         ? `<div class="video-box"><video controls preload="metadata" playsinline src="/api/submissions/${item.id}/video"></video></div>`
         : `<div class="video-stub">${icon('video')} <span>Видео не приложено (демо-сдача)</span></div>`}
+      ${item.referenceVideoUrl
+        ? `<details class="ref-video ref-video--review"><summary>${icon('video')} <span>Видео-эталон учителя для этого упражнения</span></summary>
+            <video controls preload="metadata" playsinline src="${esc(item.referenceVideoUrl)}"></video></details>`
+        : ''}
       <div class="row wrap review-meta">
         <span class="meta-pill">${icon(meta.icon)} Ученик указал: <strong>${item.result_value != null ? UI.normText(item.result_value, meta.unit) : 'не указан'}</strong></span>
         ${item.student_comment ? `<span class="meta-pill meta-pill--quote">«${esc(item.student_comment)}»</span>` : ''}
@@ -1149,6 +1426,7 @@ const Teacher = {
       case 'task-copy-yesterday': return this.copyYesterday(el);
       case 'task-add-exercise': return this.addCustomExercise(el);
       case 'task-remove-exercise': return this.removeCustomExercise(el);
+      case 'task-ref-clear': return this.clearRefInput(el);
       case 'review-submit': return this.submitReview(el);
       case 'team-select': {
         state.teamId = Number(el.dataset.id) || null;

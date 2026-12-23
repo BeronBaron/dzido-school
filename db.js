@@ -62,6 +62,10 @@ db.exec(`
     norm REAL NOT NULL DEFAULT 0,
     icon TEXT NOT NULL DEFAULT 'dumbbell',
     sort INTEGER NOT NULL DEFAULT 0,
+    ai_enabled INTEGER NOT NULL DEFAULT 1,
+    ref_video TEXT,
+    ai_profile TEXT,
+    ai_profile_at TEXT,
     created_at TEXT NOT NULL
   );
 
@@ -216,6 +220,26 @@ db.exec(`
   }
 })();
 
+// Свои упражнения учителя: ИИ-подсчёт по видео-эталону или ручная проверка.
+// Старые базы получают колонки без потери данных; уже созданные упражнения
+// без видео-эталона переводятся в ручной режим, пока учитель не загрузит видео.
+(function migrateCustomExerciseAi() {
+  const cols = db.prepare('PRAGMA table_info(task_exercises)').all().map((c) => c.name);
+  const hadAiEnabled = cols.includes('ai_enabled');
+  const additions = [
+    ['ai_enabled', 'INTEGER NOT NULL DEFAULT 1'],
+    ['ref_video', 'TEXT'],
+    ['ai_profile', 'TEXT'],
+    ['ai_profile_at', 'TEXT'],
+  ];
+  for (const [name, type] of additions) {
+    if (!cols.includes(name)) db.exec(`ALTER TABLE task_exercises ADD COLUMN ${name} ${type}`);
+  }
+  if (!hadAiEnabled) {
+    db.exec('UPDATE task_exercises SET ai_enabled = 0 WHERE ref_video IS NULL');
+  }
+})();
+
 // Рост и вес ученика указываются при регистрации. В старых базах этих
 // колонок нет — добавляем их без потери данных.
 (function migrateStudentBodyMetrics() {
@@ -334,8 +358,8 @@ function seed() {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertTaskExercise = db.prepare(`
-    INSERT INTO task_exercises (task_id, name, unit, norm, icon, sort, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO task_exercises (task_id, name, unit, norm, icon, sort, ai_enabled, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   db.exec('BEGIN');
@@ -369,8 +393,10 @@ function seed() {
     }
 
     const todayTask = taskByDate.get(today);
+    // Демо-упражнение без видео-эталона: ИИ-подсчёт выключен, проверка ручная,
+    // пока учитель не загрузит своё видео-эталон в редакторе задания.
     const todayCustomId = Number(insertTaskExercise.run(
-      todayTask.id, 'Отжимания', 'раз', 30, 'dumbbell', 0, `${today}T08:00:00`,
+      todayTask.id, 'Отжимания', 'раз', 30, 'dumbbell', 0, 0, `${today}T08:00:00`,
     ).lastInsertRowid);
 
     const metaFor = (task, exercise) => {

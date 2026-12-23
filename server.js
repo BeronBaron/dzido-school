@@ -275,16 +275,73 @@ const BUILTIN_EXERCISES = {
 
 const MAX_CUSTOM_EXERCISES = 12;
 
+// Профиль ИИ для своего упражнения: самое выраженное движение из видео-эталона
+// учителя и усреднённая форма одного повтора. Проверяем форму на сервере,
+// чтобы в базу и ученикам не попал мусор.
+const REF_PROFILE_CHANNELS = new Set([
+  'knee', 'elbow', 'hip', 'shoulder', 'hipHeight', 'torsoRaise', 'spread', 'armRaise', 'bounce',
+]);
+const REF_PROFILE_TEMPLATE_LEN = 32;
+
+function roundTo(n, digits = 2) {
+  const k = 10 ** digits;
+  return Math.round(n * k) / k;
+}
+
+function parseRefProfile(value) {
+  if (!value) return null;
+  let obj = value;
+  if (typeof value === 'string') {
+    try { obj = JSON.parse(value); } catch (err) { return null; }
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  const channel = cleanText(obj.channel, 24);
+  if (!REF_PROFILE_CHANNELS.has(channel)) return null;
+  if (!Array.isArray(obj.template) || obj.template.length !== REF_PROFILE_TEMPLATE_LEN) return null;
+  const template = obj.template.map(Number);
+  if (!template.every((v) => Number.isFinite(v) && v >= -1 && v <= 2)) return null;
+  if (!Array.isArray(obj.range) || obj.range.length !== 2) return null;
+  const range = obj.range.map(Number);
+  if (!range.every(Number.isFinite) || !(range[1] > range[0])) return null;
+  const num = (v, min, max, def) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : def;
+  };
+  return {
+    v: 1,
+    channel,
+    range: [roundTo(range[0], 2), roundTo(range[1], 2)],
+    template: template.map((v) => roundTo(v, 3)),
+    reps: Math.round(num(obj.reps, 0, 9999, 0)),
+    confidence: roundTo(num(obj.confidence, 0, 1, 0.5), 2),
+    samples: Math.round(num(obj.samples, 0, 100000, 0)),
+    durationMs: Math.round(num(obj.durationMs, 0, 3600000, 0)),
+    coverage: roundTo(num(obj.coverage, 0, 1, 0), 2),
+  };
+}
+
+function refFileExists(filename) {
+  return Boolean(filename && fs.existsSync(path.join(UPLOAD_DIR, path.basename(filename))));
+}
+
+function removeUploadFile(filename) {
+  if (!filename) return;
+  fs.unlink(path.join(UPLOAD_DIR, path.basename(filename)), () => {});
+}
+
 function getTaskExercises(task) {
   if (!task) return [];
   const list = [
-    { key: 'pullups', label: 'Подтягивания', unit: 'раз', icon: 'pullups', norm: task.pullups || 0, builtin: true },
-    { key: 'squats', label: 'Приседания', unit: 'раз', icon: 'squats', norm: task.squats || 0, builtin: true },
-    { key: 'run', label: 'Бег', unit: 'м', icon: 'run', norm: task.run_m || 0, builtin: true },
+    { key: 'pullups', label: 'Подтягивания', unit: 'раз', icon: 'pullups', norm: task.pullups || 0, builtin: true, aiEnabled: true },
+    { key: 'squats', label: 'Приседания', unit: 'раз', icon: 'squats', norm: task.squats || 0, builtin: true, aiEnabled: true },
+    { key: 'run', label: 'Бег', unit: 'м', icon: 'run', norm: task.run_m || 0, builtin: true, aiEnabled: true },
   ];
   if (!task.id) return list;
   const custom = db.prepare('SELECT * FROM task_exercises WHERE task_id = ? ORDER BY sort, id').all(task.id);
   for (const row of custom) {
+    const aiEnabled = row.ai_enabled === undefined || row.ai_enabled === null ? true : Boolean(row.ai_enabled);
+    const hasRefVideo = refFileExists(row.ref_video);
+    const aiProfile = hasRefVideo ? parseRefProfile(row.ai_profile) : null;
     list.push({
       key: `custom:${row.id}`,
       id: row.id,
@@ -293,9 +350,22 @@ function getTaskExercises(task) {
       icon: row.icon || 'dumbbell',
       norm: row.norm,
       builtin: false,
+      aiEnabled,
+      hasRefVideo,
+      aiProfile,
+      aiReady: Boolean(aiEnabled && hasRefVideo && aiProfile),
+      refVideoUrl: hasRefVideo ? `/api/task-exercises/${row.id}/reference-video` : null,
     });
   }
   return list;
+}
+
+function referenceVideoUrlForExercise(exercise) {
+  const match = /^custom:(\d+)$/.exec(String(exercise || ''));
+  if (!match) return null;
+  const row = db.prepare('SELECT ref_video FROM task_exercises WHERE id = ?').get(Number(match[1]));
+  if (!row || !refFileExists(row.ref_video)) return null;
+  return `/api/task-exercises/${Number(match[1])}/reference-video`;
 }
 
 function withExercises(task) {
@@ -342,7 +412,11 @@ function readCustomExercises(input) {
     const rawId = Number(raw.id);
     const id = Number.isInteger(rawId) && rawId > 0 ? rawId : null;
     const icon = cleanText(raw.icon, 20) || guessExerciseIcon(name, unit);
-    list.push({ id, name, unit, norm, icon });
+    // ИИ-подсчёт: по видео-эталону (true) или ручная проверка (false).
+    const aiEnabled = !(raw.aiEnabled === false || raw.aiEnabled === 'false' || raw.aiEnabled === 0 || raw.aiEnabled === '0');
+    const rawCopy = Number(raw.copyFromId);
+    const copyFromId = Number.isInteger(rawCopy) && rawCopy > 0 ? rawCopy : null;
+    list.push({ id, name, unit, norm, icon, aiEnabled, copyFromId });
   }
   return { list };
 }
@@ -372,7 +446,8 @@ function submissionExerciseMeta(row, task = null) {
 // ---------------------------------------------------------------------------
 
 const AI_STATUSES = new Set(['ok', 'failed', 'skipped']);
-const AI_EXERCISES = new Set(['squats', 'pushups', 'pullups', 'jumps', 'jumping_jacks', 'situps']);
+// 'reference' — подсчёт по видео-эталону учителя для своего упражнения.
+const AI_EXERCISES = new Set(['squats', 'pushups', 'pullups', 'jumps', 'jumping_jacks', 'situps', 'reference']);
 
 function parseAiWarnings(value) {
   let list = value;
@@ -747,6 +822,7 @@ app.put('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
   const parsedCustom = readCustomExercises(req.body.customExercises);
   if (parsedCustom.error) return res.status(400).json({ error: parsedCustom.error });
 
+  const removedRefFiles = [];
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare(`
@@ -762,29 +838,66 @@ app.put('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
     const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.id, date);
 
     if (parsedCustom.list) {
-      const existingRows = db.prepare('SELECT id FROM task_exercises WHERE task_id = ?').all(task.id);
-      const existingIds = new Set(existingRows.map((row) => row.id));
+      const existingRows = db.prepare('SELECT id, ref_video FROM task_exercises WHERE task_id = ?').all(task.id);
+      const existingById = new Map(existingRows.map((row) => [row.id, row]));
       const keepIds = new Set();
       const updateRow = db.prepare(`
-        UPDATE task_exercises SET name = ?, unit = ?, norm = ?, icon = ?, sort = ?
+        UPDATE task_exercises SET name = ?, unit = ?, norm = ?, icon = ?, sort = ?, ai_enabled = ?
         WHERE id = ? AND task_id = ?
       `);
       const insertRow = db.prepare(`
-        INSERT INTO task_exercises (task_id, name, unit, norm, icon, sort, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO task_exercises (task_id, name, unit, norm, icon, sort, ai_enabled, ref_video, ai_profile, ai_profile_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      const findCopySource = db.prepare(`
+        SELECT te.ref_video, te.ai_enabled, te.ai_profile, te.ai_profile_at
+        FROM task_exercises te JOIN tasks t ON t.id = te.task_id
+        WHERE te.id = ? AND t.teacher_id = ?
       `);
       parsedCustom.list.forEach((ex, index) => {
-        if (ex.id && existingIds.has(ex.id)) {
-          updateRow.run(ex.name, ex.unit, ex.norm, ex.icon, index, ex.id, task.id);
+        const aiEnabled = ex.aiEnabled ? 1 : 0;
+        if (ex.id && existingById.has(ex.id)) {
+          updateRow.run(ex.name, ex.unit, ex.norm, ex.icon, index, aiEnabled, ex.id, task.id);
           keepIds.add(ex.id);
-        } else {
-          const result = insertRow.run(task.id, ex.name, ex.unit, ex.norm, ex.icon, index, localDateTime());
-          keepIds.add(Number(result.lastInsertRowid));
+          return;
         }
+        // «Скопировать вчерашнее»: переносим видео-эталон и профиль ИИ
+        // отдельной копией файла, чтобы упражнения не зависели друг от друга.
+        let refVideo = null;
+        let aiProfile = null;
+        let aiProfileAt = null;
+        if (ex.copyFromId) {
+          const src = findCopySource.get(ex.copyFromId, req.user.id);
+          if (src && src.ref_video) {
+            const srcFile = path.join(UPLOAD_DIR, path.basename(src.ref_video));
+            if (fs.existsSync(srcFile)) {
+              const ext = path.extname(src.ref_video).toLowerCase() || '.mp4';
+              const copiedName = `${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
+              try {
+                fs.copyFileSync(srcFile, path.join(UPLOAD_DIR, copiedName));
+                refVideo = copiedName;
+                aiProfile = src.ai_profile || null;
+                aiProfileAt = src.ai_profile_at || null;
+              } catch (copyErr) {
+                refVideo = null;
+                aiProfile = null;
+                aiProfileAt = null;
+              }
+            }
+          }
+        }
+        const result = insertRow.run(
+          task.id, ex.name, ex.unit, ex.norm, ex.icon, index, aiEnabled,
+          refVideo, aiProfile, aiProfileAt, localDateTime(),
+        );
+        keepIds.add(Number(result.lastInsertRowid));
       });
       const deleteRow = db.prepare('DELETE FROM task_exercises WHERE id = ? AND task_id = ?');
-      for (const existingId of existingIds) {
-        if (!keepIds.has(existingId)) deleteRow.run(existingId, task.id);
+      for (const [existingId, row] of existingById) {
+        if (!keepIds.has(existingId)) {
+          deleteRow.run(existingId, task.id);
+          if (row.ref_video) removedRefFiles.push(row.ref_video);
+        }
       }
     }
     db.exec('COMMIT');
@@ -792,9 +905,59 @@ app.put('/api/teacher/task', requireAuth, requireTeacher, (req, res) => {
     try { db.exec('ROLLBACK'); } catch (rollbackErr) { /* ignore */ }
     throw err;
   }
+  for (const file of removedRefFiles) removeUploadFile(file);
 
   const task = db.prepare('SELECT * FROM tasks WHERE teacher_id = ? AND date = ?').get(req.user.id, date);
   res.json({ task: withExercises(task) });
+});
+
+function findTeacherExercise(id, teacherId) {
+  return db.prepare(`
+    SELECT te.*, t.teacher_id
+    FROM task_exercises te JOIN tasks t ON t.id = te.task_id
+    WHERE te.id = ? AND t.teacher_id = ?
+  `).get(id, teacherId) || null;
+}
+
+function exercisePayloadById(row) {
+  const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(row.task_id);
+  return getTaskExercises(task).find((ex) => ex.id === row.id) || null;
+}
+
+// Видео-эталон своего упражнения: учитель загружает короткое видео, как
+// выполнять упражнение. Старый профиль ИИ сбрасывается — новый построит
+// браузер учителя сразу после загрузки.
+app.post('/api/teacher/task-exercises/:id/reference', requireAuth, requireTeacher, handleUpload, (req, res) => {
+  const cleanup = (status, message) => {
+    removeUploaded(req.file);
+    return res.status(status).json({ error: message });
+  };
+  const id = Number(req.params.id);
+  const row = findTeacherExercise(id, req.user.id);
+  if (!row) return cleanup(404, 'Упражнение не найдено');
+  if (!req.file) return cleanup(400, 'Прикрепите видео-эталон');
+
+  const oldFile = row.ref_video;
+  db.prepare('UPDATE task_exercises SET ref_video = ?, ai_profile = NULL, ai_profile_at = NULL WHERE id = ?')
+    .run(req.file.filename, id);
+  if (oldFile && oldFile !== req.file.filename) removeUploadFile(oldFile);
+  return res.status(201).json({ ok: true, exercise: exercisePayloadById(row) });
+});
+
+// Профиль ИИ по видео-эталону (движение + шаблон повтора), который построил
+// браузер учителя. Сервер проверяет формат и хранит его для учеников.
+app.post('/api/teacher/task-exercises/:id/reference-profile', requireAuth, requireTeacher, (req, res) => {
+  const id = Number(req.params.id);
+  const row = findTeacherExercise(id, req.user.id);
+  if (!row) return res.status(404).json({ error: 'Упражнение не найдено' });
+  if (!refFileExists(row.ref_video)) return res.status(409).json({ error: 'Сначала загрузите видео-эталон' });
+  const profile = parseRefProfile(req.body && req.body.profile);
+  if (!profile) {
+    return res.status(400).json({ error: 'ИИ не смог разобрать видео-эталон. Загрузите другое видео или отключите ИИ-подсчёт.' });
+  }
+  db.prepare('UPDATE task_exercises SET ai_profile = ?, ai_profile_at = ? WHERE id = ?')
+    .run(JSON.stringify(profile), localDateTime(), id);
+  return res.json({ ok: true, exercise: exercisePayloadById(row) });
 });
 
 app.get('/api/teacher/tasks', requireAuth, requireTeacher, (req, res) => {
@@ -828,6 +991,7 @@ app.get('/api/teacher/review', requireAuth, requireTeacher, (req, res) => {
       ...submissionExerciseMeta(row, { pullups: row.pullups, squats: row.squats, run_m: row.run_m }),
       ai: submissionAiFromRow(row),
       hasVideo: Boolean(videoPath && fs.existsSync(path.join(UPLOAD_DIR, videoPath))),
+      referenceVideoUrl: referenceVideoUrlForExercise(row.exercise),
     };
   });
   res.json({ items });
@@ -1187,7 +1351,31 @@ app.post('/api/student/submissions', requireAuth, requireStudent, handleUpload, 
 
   const aiResult = readAiMeta(req.body);
   if (aiResult.error) return cleanup(400, aiResult.error);
-  const ai = aiResult.meta;
+  let ai = aiResult.meta;
+  // Свои упражнения: ИИ работает только по эталону учителя. Если учитель
+  // отключил ИИ или ещё не загрузил видео-эталон — фиксируем ручную проверку,
+  // что бы ни прислал клиент (например, старая закэшированная страница).
+  if (!exerciseMeta.builtin) {
+    if (exerciseMeta.aiEnabled === false) {
+      ai = {
+        status: 'skipped', exercise: null, count: null, confidence: null,
+        reason: 'ИИ-подсчёт отключён учителем для этого упражнения',
+        warnings: [], model: 'pose_landmarker_lite', durationMs: null,
+      };
+    } else if (!exerciseMeta.aiReady) {
+      ai = {
+        status: 'skipped', exercise: null, count: null, confidence: null,
+        reason: 'Учитель ещё не настроил ИИ для этого упражнения',
+        warnings: [], model: 'pose_landmarker_lite', durationMs: null,
+      };
+    } else if (ai && ai.status === 'ok' && ai.exercise !== 'reference') {
+      ai = {
+        status: 'skipped', exercise: null, count: null, confidence: null,
+        reason: 'ИИ не пересчитал видео по эталону учителя',
+        warnings: [], model: 'pose_landmarker_lite', durationMs: null,
+      };
+    }
+  }
 
   const result = db.prepare(`
     INSERT INTO submissions (student_id, task_id, exercise, exercise_name, exercise_unit, exercise_icon, exercise_norm,
@@ -1316,6 +1504,25 @@ app.get('/api/submissions/:id/video', requireAuth, (req, res) => {
   if (!submission.video_path) return res.status(404).json({ error: 'К этой сдаче видео не приложено' });
 
   const file = path.join(UPLOAD_DIR, path.basename(submission.video_path));
+  if (!fs.existsSync(file)) return res.status(404).json({ error: 'Файл не найден' });
+  return res.sendFile(file);
+});
+
+// Видео-эталон своего упражнения: доступно учителю-владельцу и ученикам его
+// команд (ученик может посмотреть, как правильно выполнять упражнение).
+app.get('/api/task-exercises/:id/reference-video', requireAuth, (req, res) => {
+  const id = Number(req.params.id);
+  const row = db.prepare(`
+    SELECT te.ref_video, t.teacher_id
+    FROM task_exercises te JOIN tasks t ON t.id = te.task_id
+    WHERE te.id = ?
+  `).get(id);
+  if (!row) return res.status(404).json({ error: 'Видео-эталон не найдено' });
+  const isTeacher = req.user.role === 'teacher' && req.user.id === row.teacher_id;
+  const isStudent = req.user.role === 'student' && req.user.teacher_id === row.teacher_id;
+  if (!isTeacher && !isStudent) return res.status(403).json({ error: 'Нет доступа к этому видео' });
+  if (!row.ref_video) return res.status(404).json({ error: 'Видео-эталон не загружено' });
+  const file = path.join(UPLOAD_DIR, path.basename(row.ref_video));
   if (!fs.existsSync(file)) return res.status(404).json({ error: 'Файл не найден' });
   return res.sendFile(file);
 });
