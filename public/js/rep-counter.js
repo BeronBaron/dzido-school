@@ -1196,6 +1196,47 @@
     };
   }
 
+  // Применяет готовые настройки детектора (шаблон, исходное положение и
+  // чувствительность) к уже сглаженному плотному ряду канала — ровно так же,
+  // как профиль учителя применяется к видео ученика. Через эту функцию идут
+  // и подсчёт у ученика, и проверка кандидатов при калибровке под число
+  // учителя, поэтому achieved/exact в профиле совпадают с реальным подсчётом.
+  function applyRefDetector(dense, templateInput, dirInput, scanInput) {
+    const dir = dirInput === 'low' ? 'low' : 'high';
+    const scan = normalizeRefScan(scanInput);
+    const template = Array.isArray(templateInput) ? templateInput.map(Number) : [];
+    const rr = refRobustRange(dense.smooth);
+    const canon = canonicalizeRefSeries(dense.smooth, rr, dir);
+    const rawCycles = scanRefCyclesNormalized(canon, dense.times, scan);
+    const cycles = [];
+    const sims = [];
+    const reps = [];
+    for (const c of rawCycles) {
+      const seg = resampleRefSegment(canon, c.startIdx, c.endIdx, REF_TEMPLATE_LEN, 0, 1);
+      const tpl = templateForRefCycle(template, c, canon);
+      const sim = pearsonRef(seg, tpl);
+      sims.push(sim);
+      if (sim >= REF_MATCH_MIN) {
+        cycles.push(c);
+        reps.push(round2(dense.times[c.endIdx] / 1000));
+      }
+    }
+    return {
+      rr,
+      canon,
+      scan,
+      dir,
+      rawCycles,
+      cycles,
+      sims,
+      reps,
+      count: cycles.length,
+      rejected: rawCycles.length - cycles.length,
+      candidate: rawCycles.length,
+      simMean: sims.length ? sims.reduce((a, b) => a + b, 0) / sims.length : null,
+    };
+  }
+
   function refScanDeviation(scan) {
     return Math.abs(scan.lowFrac - REF_SCAN_DEFAULTS.lowFrac)
       + Math.abs(scan.highFrac - REF_SCAN_DEFAULTS.highFrac)
@@ -1215,7 +1256,10 @@
     if (q.gapCv != null) score -= Math.min(q.gapCv, 1.5) * (extra.calibrating ? 1.7 : 1.3);
     if (q.durCv != null) score -= Math.min(q.durCv, 1.5) * 0.8;
     score -= q.partials * 0.2;
-    score -= refScanDeviation(scan) * (extra.calibrating ? 0.5 : 1.2);
+    // При калибровке под число учителя сильнее штрафуем уход от штатной
+    // чувствительности: подгонка порогов «в упор» под один ряд ловит шум и
+    // даёт лишний/потерянный повтор при повторном анализе того же видео.
+    score -= refScanDeviation(scan) * (extra.calibrating ? 3 : 1.2);
     score += Math.min(n, 12) * 0.05;
     if (extra.channelScore != null) score += Math.min(extra.channelScore, 10) * 0.015;
     if (extra.channelPreferred) score += 0.1;
@@ -1470,10 +1514,12 @@
   // перебираем каналы, исходное положение и чувствительность, пока на
   // видео-эталоне не получится ровно столько повторов. Именно эти настройки
   // затем применяются к видео ученика.
+  // Прежние канал/направление не тянем как приоритет: они могли быть
+  // подогнаны под ошибочное число. Ориентируемся на физически правильное
+  // исходное положение (isRest) и минимальную правку штатной чувствительности;
+  // число повторов проверяем тем же способом, каким его считает ученик.
   function calibrateRefCandidates(candidates, targetReps, opts = {}) {
     if (!candidates || !candidates.length) return null;
-    const preferredChannel = opts.channel || null;
-    const preferredDir = opts.dir || null;
     const base = normalizeRefScan(opts.baseScan || REF_SCAN_DEFAULTS);
     let exactCredible = null;
     let exactAny = null;
@@ -1490,10 +1536,11 @@
           if (!rawCycles.length) continue;
           const q = evaluateRefCycles(canon, cand.dense.times, rawCycles);
           if (!q || !q.cycles.length) continue;
+          const applied = applyRefDetector(cand.dense, q.template, dir, scan);
+          const count = applied.count;
           const fit = scoreRefFit(q.cycles, q, scan, {
             channelScore: cand.score,
-            channelPreferred: Boolean(preferredChannel && cand.ch.key === preferredChannel),
-            dirPreferred: preferredDir ? dir === preferredDir : isRest,
+            dirPreferred: isRest,
             dirPreferredBonus: 0.08,
             calibrating: true,
           });
@@ -1504,11 +1551,12 @@
             isRest,
             canon,
             scan,
-            cycles: q.cycles,
+            cycles: applied.cycles,
             q,
             fit,
-            count: q.cycles.length,
-            credible: isCredibleRefFit(q, q.cycles),
+            count,
+            credible: count > 0 && count === q.cycles.length
+              && isCredibleRefFit(q, applied.cycles),
           };
           if (!bestFit || fit > bestFit.fit) bestFit = entry;
           if (entry.credible && (!bestCredible || fit > bestCredible.fit)) bestCredible = entry;
@@ -1584,6 +1632,8 @@
     const template = chosen.q && chosen.q.template
       ? chosen.q.template
       : (buildRefTemplate(canon, chosen.cycles) || profile.template.map(Number));
+    // achieved — сколько повторов реально насчитает ученический путь
+    // (applyRefDetector) с этими шаблоном, направлением и чувствительностью.
     const achieved = chosen.count;
     const credible = Boolean(chosen.credible);
     return {
@@ -1870,26 +1920,22 @@
         } else {
           // Новый профиль: тот же канал, исходное положение и чувствительность
           // (scan), что ИИ подобрал по видео-эталону, в том числе с поправкой
-          // учителя на реальное число повторов.
+          // учителя на реальное число повторов. Тот же путь подсчёта
+          // (applyRefDetector), которым проверяется калибровка.
           const dir = profile.dir === 'low' ? 'low' : 'high';
           const scan = normalizeRefScan(profile.scan);
-          const canon = canonicalizeRefSeries(dense.smooth, rr, dir);
-          cycles = scanRefCyclesNormalized(canon, dense.times, scan);
-          for (const c of cycles) {
-            const seg = resampleRefSegment(canon, c.startIdx, c.endIdx, REF_TEMPLATE_LEN, 0, 1);
-            const tpl = templateForRefCycle(template, c, canon);
-            const sim = pearsonRef(seg, tpl);
-            sims.push(sim);
-            if (sim >= REF_MATCH_MIN) {
-              count += 1;
-              reps.push(round2(dense.times[c.endIdx] / 1000));
-            } else {
-              rejected += 1;
-            }
-          }
+          const applied = applyRefDetector(dense, template, dir, scan);
+          cycles = applied.rawCycles;
+          count = applied.count;
+          rejected = applied.rejected;
+          candidate = applied.candidate;
+          if (applied.sims.length) simMean = applied.simMean;
+          for (const rep of applied.reps) reps.push(rep);
         }
-        candidate = cycles.length;
-        if (sims.length) simMean = sims.reduce((a, b) => a + b, 0) / sims.length;
+        if (legacyProfile) {
+          candidate = cycles.length;
+          if (sims.length) simMean = sims.reduce((a, b) => a + b, 0) / sims.length;
+        }
       }
 
       const rhythmCv = repRhythmCv(reps);
