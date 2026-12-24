@@ -664,6 +664,7 @@ const Teacher = {
       copyReps: refReps,
       copyAiReps: refAiReps,
       copyConf: profile && profile.confidence != null ? Math.round(Number(profile.confidence) * 100) : null,
+      copyCal: refCal,
     };
     const attrs = [
       `data-ref-key="${key}"`,
@@ -682,6 +683,9 @@ const Teacher = {
       info.copyOk ? `data-copy-reps="${info.copyReps}"` : '',
       info.copyOk ? `data-copy-ai-reps="${info.copyAiReps}"` : '',
       info.copyConf != null ? `data-copy-conf="${info.copyConf}"` : '',
+      info.copyOk && info.copyCal
+        ? `data-copy-cal="${info.copyCal.exact ? 'exact' : 'off'}:${info.copyCal.credible ? '1' : '0'}:${info.copyCal.achieved}"`
+        : '',
     ].filter(Boolean).join(' ');
     return `<div class="custom-row" data-custom-row ${attrs}>
       <label class="field custom-row__name">
@@ -758,17 +762,28 @@ const Teacher = {
       const ai = info.refAiReps != null ? info.refAiReps : info.refReps;
       const manual = ai !== info.refReps;
       const cal = info.refCal || null;
-      const saved = manual
-        ? `Видео-эталон загружено: в видео ${info.refReps} ${word(info.refReps)} (указал учитель; ИИ насчитал ${ai}${conf(info.refConf)}).`
-        : `Видео-эталон загружено: в видео ${info.refReps} ${word(info.refReps)}${conf(info.refConf)}.`;
+      // После перекалибровки под число учителя детектор считает уже другое
+      // число (cal.achieved): показываем его как актуальный результат ИИ,
+      // а исходное число ИИ (ai) — как справку, сколько он насчитал до правки.
+      const tuned = Boolean(cal && manual && cal.exact && cal.achieved === info.refReps);
+      let saved;
+      if (tuned) {
+        saved = cal.credible
+          ? `Видео-эталон загружено: в видео ${info.refReps} ${word(info.refReps)}. ИИ перенастроен под число учителя и теперь считает ${cal.achieved} ${word(cal.achieved)}${conf(info.refConf)}.`
+          : `Видео-эталон загружено: в видео ${info.refReps} ${word(info.refReps)}. ИИ перенастроен под число учителя и считает ${cal.achieved} ${word(cal.achieved)}, но серия повторов получилась неровной${conf(info.refConf)}.`;
+      } else if (manual) {
+        saved = `Видео-эталон загружено: в видео ${info.refReps} ${word(info.refReps)} (указал учитель; ИИ насчитал ${ai}${conf(info.refConf)}).`;
+      } else {
+        saved = `Видео-эталон загружено: в видео ${info.refReps} ${word(info.refReps)}${conf(info.refConf)}.`;
+      }
       let hint;
       if (manual && cal) {
         if (cal.exact && cal.credible) {
-          hint = `ИИ насчитал ${ai} ${word(ai)}, но сохранено число учителя. Детектор для учеников настроен под ${info.refReps} ${word(info.refReps)} — можно изменить число и сохранить задание.`;
+          hint = `Изначально ИИ насчитал ${ai} ${word(ai)}, но вы указали ${info.refReps} ${word(info.refReps)} — детектор для учеников перестроен под это число, и ИИ теперь считает ${cal.achieved} ${word(cal.achieved)}. Можно изменить число и сохранить задание ещё раз.`;
         } else if (cal.exact) {
-          hint = `ИИ насчитал ${ai} ${word(ai)}, сохранено число учителя. Детектор настроен под ${info.refReps} ${word(info.refReps)}, но серия повторов получилась неровной — проверяйте учеников внимательнее.`;
+          hint = `Изначально ИИ насчитал ${ai} ${word(ai)}, вы указали ${info.refReps} ${word(info.refReps)} — детектор настроен под ${cal.achieved} ${word(cal.achieved)}, но серия повторов получилась неровной — проверяйте учеников внимательнее.`;
         } else {
-          hint = `ИИ насчитал ${ai} ${word(ai)}, сохранено число учителя ${info.refReps}. Точно настроить детектор не удалось (ИИ находит ${cal.achieved}) — проверяйте результаты учеников вручную.`;
+          hint = `Изначально ИИ насчитал ${ai} ${word(ai)}, вы указали ${info.refReps} ${word(info.refReps)}, но точно настроить детектор не удалось (ИИ находит ${cal.achieved} ${word(cal.achieved)}) — проверяйте результаты учеников вручную.`;
         }
       } else if (manual) {
         hint = `ИИ насчитал ${ai} ${word(ai)}, но сохранено число учителя. Чтобы ИИ подстроил подсчёт у учеников, загрузите видео-эталон заново.`;
@@ -787,7 +802,12 @@ const Teacher = {
     if (info.copyFrom && info.copyOk) {
       const ai = info.copyAiReps != null ? info.copyAiReps : info.copyReps;
       const manual = ai !== info.copyReps;
-      return `<div class="custom-ai__status">${icon('copy')} <span>Видео-эталон и настройки ИИ будут скопированы из вчерашнего задания (в видео ${info.copyReps} ${word(info.copyReps)}${manual ? ` — указал учитель, ИИ насчитал ${ai}` : ''}${conf(info.copyConf)}).</span></div>
+      const cal = info.copyCal || null;
+      const tuned = Boolean(cal && manual && cal.exact && cal.credible && cal.achieved === info.copyReps);
+      const copyText = tuned
+        ? `Видео-эталон и настройки ИИ будут скопированы из вчерашнего задания (в видео ${info.copyReps} ${word(info.copyReps)} — указал учитель; ИИ перенастроен под это число и теперь считает ${cal.achieved}${conf(info.copyConf)}).`
+        : `Видео-эталон и настройки ИИ будут скопированы из вчерашнего задания (в видео ${info.copyReps} ${word(info.copyReps)}${manual ? ` — указал учитель, ИИ насчитал ${ai}` : ''}${conf(info.copyConf)}).`;
+      return `<div class="custom-ai__status">${icon('copy')} <span>${copyText}</span></div>
         ${countField(info.copyReps, 'Если число неверное — исправьте его перед сохранением.')}
         <div class="custom-ai__file"><span class="muted small">Заменить видео-эталон:</span> ${fileInput('Заменить видео-эталон')}</div>`;
     }
@@ -804,15 +824,17 @@ const Teacher = {
     const copyAiReps = row.dataset.copyAiReps != null && row.dataset.copyAiReps !== ''
       ? Number(row.dataset.copyAiReps) : copyReps;
     const profileConf = row.dataset.refConf ? Number(row.dataset.refConf) : null;
-    let refCal = null;
-    if (row.dataset.refCal) {
-      const parts = row.dataset.refCal.split(':');
-      refCal = {
+    const parseCal = (raw) => {
+      if (!raw) return null;
+      const parts = raw.split(':');
+      return {
         exact: parts[0] === 'exact',
         credible: parts[1] === '1',
         achieved: Number(parts[2]) || 0,
       };
-    }
+    };
+    const refCal = parseCal(row.dataset.refCal);
+    const copyCal = parseCal(row.dataset.copyCal);
     const info = {
       key: row.dataset.refKey,
       refVideo: row.dataset.refVideo === '1',
@@ -827,6 +849,7 @@ const Teacher = {
       copyReps,
       copyAiReps,
       copyConf: row.dataset.copyConf ? Number(row.dataset.copyConf) : null,
+      copyCal,
     };
     const box = row.querySelector('[data-custom-ref]');
     if (box) box.innerHTML = this.customRefHtml(info);
