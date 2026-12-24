@@ -170,7 +170,7 @@ const Student = {
       : aiMode === 'unready'
         ? `<p class="field-hint field-hint--ai">${icon('info')} <span>Учитель ещё не настроил ИИ для этого упражнения — введите результат вручную.</span></p>`
         : aiMode === 'reference'
-          ? `<p class="field-hint field-hint--ai">${icon('sparkles')} <span>ИИ сверит ваше видео с эталоном учителя и посчитает повторы.</span></p>`
+          ? `<p class="field-hint field-hint--ai">${icon('sparkles')} <span>ИИ сверит ваше видео с эталоном учителя и посчитает повторы. Если учитель зачтёт ваше число, ИИ запомнит это выполнение и будет считать по нему.</span></p>`
           : '';
     const refVideoBlock = this._uploadMeta.refVideoUrl
       ? `<details class="ref-video">
@@ -198,6 +198,7 @@ const Student = {
         <input type="hidden" name="aiWarnings" data-ai-field="aiWarnings" value="">
         <input type="hidden" name="aiModel" data-ai-field="aiModel" value="">
         <input type="hidden" name="aiDurationMs" data-ai-field="aiDurationMs" value="">
+        <input type="hidden" name="aiSeries" data-ai-field="aiSeries" value="">
         <label class="upload-drop">
           <span class="upload-drop__icon">${icon('upload')}</span>
           <strong>Выбрать видео</strong>
@@ -443,6 +444,7 @@ const Student = {
     setField('aiWarnings', JSON.stringify(result.warnings || []));
     setField('aiModel', result.model || '');
     setField('aiDurationMs', result.durationMs || 0);
+    setField('aiSeries', result.status === 'ok' && result.series ? JSON.stringify(result.series) : '');
 
     const submit = form.querySelector('[data-upload-submit]');
     if (submit) {

@@ -95,6 +95,8 @@ db.exec(`
     ai_analyzed_at TEXT,
     ai_reviewed INTEGER NOT NULL DEFAULT 0,
     ai_corrected INTEGER NOT NULL DEFAULT 0,
+    ai_series TEXT,
+    ai_learned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     reviewed_at TEXT
   );
@@ -172,6 +174,8 @@ db.exec(`
         ai_analyzed_at TEXT,
         ai_reviewed INTEGER NOT NULL DEFAULT 0,
         ai_corrected INTEGER NOT NULL DEFAULT 0,
+        ai_series TEXT,
+        ai_learned INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         reviewed_at TEXT
       );
@@ -181,6 +185,9 @@ db.exec(`
       'exercise_name', 'exercise_unit', 'exercise_icon', 'exercise_norm',
       'video_path', 'result_value', 'student_comment', 'status', 'score',
       'teacher_comment', 'created_at', 'reviewed_at',
+      'ai_status', 'ai_exercise', 'ai_count', 'ai_confidence', 'ai_reason', 'ai_warnings',
+      'ai_model', 'ai_duration_ms', 'ai_analyzed_at', 'ai_reviewed', 'ai_corrected',
+      'ai_series', 'ai_learned',
     ];
     const shared = targetCols.filter((c) => cols.includes(c));
     const columnList = shared.map((c) => `"${c}"`).join(', ');
@@ -214,6 +221,8 @@ db.exec(`
     ['ai_analyzed_at', 'TEXT'],
     ['ai_reviewed', 'INTEGER NOT NULL DEFAULT 0'],
     ['ai_corrected', 'INTEGER NOT NULL DEFAULT 0'],
+    ['ai_series', 'TEXT'],
+    ['ai_learned', 'INTEGER NOT NULL DEFAULT 0'],
   ];
   for (const [name, type] of additions) {
     if (!cols.includes(name)) db.exec(`ALTER TABLE submissions ADD COLUMN ${name} ${type}`);

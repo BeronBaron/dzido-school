@@ -283,7 +283,7 @@ function aiBadge(ai, opts = {}) {
     text = `ИИ не считал: ${esc(ai.reason || 'не поддерживается')}`;
   }
   const state = opts.reviewed && ai.reviewed
-    ? `<span class="ai-pill__state">${ai.corrected ? 'исправлено учителем' : 'подтверждено'}</span>`
+    ? `<span class="ai-pill__state">${ai.learned ? 'ответ ученика принят · ИИ запомнил' : (ai.corrected ? 'исправлено учителем' : 'подтверждено')}</span>`
     : '';
   return `<span class="ai-pill ai-pill--${esc(ai.status)}">${icon('sparkles')} <span>${text}</span>${state ? ` ${state}` : ''}</span>`;
 }

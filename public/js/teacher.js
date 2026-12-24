@@ -1160,7 +1160,7 @@ const Teacher = {
           ${studentDiff}
         </div>
         ${warnings}
-        <p class="review-ai__hint">Подтвердите число ИИ или исправьте его в поле «Итоговый результат» — оно сохранится как итог ученика.</p>
+        <p class="review-ai__hint">Подтвердите число ИИ или исправьте его в поле «Итоговый результат» — оно сохранится как итог ученика. Если зачтёте своё число, ИИ примет ответ ученика как правильный и запомнит это выполнение.</p>
       </div>`;
     }
     const rawReason = String(ai.reason || (ai.status === 'failed' ? 'не удалось распознать повторы' : 'анализ не выполнялся'))
@@ -1298,8 +1298,9 @@ const Teacher = {
         const suffix = res && res.aiReviewed
           ? (res.aiCorrected ? ' · результат исправлен' : ' · результат ИИ подтверждён')
           : '';
+        const learned = res && res.aiLearned ? ' · ИИ принял ответ ученика и запомнил' : '';
         UI.celebrate({ count: 70 });
-        toast(`Сдача зачтена · ${scoreNum}/10${suffix}`, 'success');
+        toast(`Сдача зачтена · ${scoreNum}/10${suffix}${learned}`, 'success');
       } else {
         toast('Сдача отклонена', 'info');
       }

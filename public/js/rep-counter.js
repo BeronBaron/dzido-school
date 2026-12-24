@@ -584,6 +584,9 @@
     minIntervalMs: [140, 180, 220, 280, 360],
   };
   const REF_MAX_SERIES_POINTS = 360;
+  // Сколько принятых учителем выполнений учеников храним в профиле как
+  // примеры для дообучения (старые вытесняются).
+  const REF_MAX_LEARNED = 8;
   // Минимальная корреляция формы повтора с шаблоном. Порог невысокий:
   // на тёмных/далёких видео поза шумит, и реальный повтор может совпасть по
   // форме лишь частично. Совсем непохожие циклы (случайный шум) отсекаются.
@@ -828,6 +831,17 @@
       const series = profile.refSeries;
       if (!series || !Array.isArray(series.timesMs) || series.timesMs.length < 2
         || !series.channels || typeof series.channels !== 'object') return false;
+    }
+    if (profile.learned != null) {
+      if (!Array.isArray(profile.learned) || profile.learned.length > 64) return false;
+      for (const item of profile.learned) {
+        if (!item || typeof item !== 'object') return false;
+        const reps = Number(item.reps);
+        if (!Number.isInteger(reps) || reps < 0 || reps > 9999) return false;
+        const series = item.series;
+        if (!series || !Array.isArray(series.timesMs) || series.timesMs.length < 2
+          || !series.channels || typeof series.channels !== 'object') return false;
+      }
     }
     return true;
   }
@@ -1510,6 +1524,59 @@
     return list;
   }
 
+  // Проверка компактного сигнала позы ученика (тот же формат, что refSeries
+  // эталона). Чужие/битые поля отбрасываем, чтобы сервер и профиль не приняли
+  // мусор; полностью пустой сигнал → null.
+  function sanitizeRefSeriesInput(value) {
+    let obj = value;
+    if (typeof value === 'string') {
+      try { obj = JSON.parse(value); } catch (err) { return null; }
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    if (!Array.isArray(obj.timesMs) || obj.timesMs.length < 2
+      || obj.timesMs.length > REF_MAX_SERIES_POINTS) return null;
+    const times = obj.timesMs.map(Number);
+    if (!times.every(Number.isFinite)) return null;
+    for (let i = 1; i < times.length; i += 1) {
+      if (!(times[i] > times[i - 1])) return null;
+    }
+    if (!obj.channels || typeof obj.channels !== 'object' || Array.isArray(obj.channels)) return null;
+    const channels = {};
+    let any = false;
+    for (const ch of REF_CHANNELS) {
+      const raw = obj.channels[ch.key];
+      const arr = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.values) ? raw.values : null);
+      if (!arr || arr.length !== times.length) continue;
+      const values = [];
+      let valid = 0;
+      let ok = true;
+      for (const v of arr) {
+        if (v === null || v === undefined || v === '') { values.push(null); continue; }
+        const num = Number(v);
+        if (!Number.isFinite(num)) { ok = false; break; }
+        values.push(round3(num));
+        valid += 1;
+      }
+      if (!ok || valid < 2) continue;
+      const rawCov = !Array.isArray(raw) && raw && Number.isFinite(Number(raw.coverage))
+        ? clamp(Number(raw.coverage), 0, 1) : null;
+      channels[ch.key] = {
+        values,
+        coverage: round2(rawCov == null ? valid / times.length : rawCov),
+      };
+      any = true;
+    }
+    if (!any) return null;
+    return { v: 1, timesMs: times.map((t) => round2(t)), channels };
+  }
+
+  function refCandidatesMap(series) {
+    const list = buildRefCandidatesFromSeries(series);
+    const map = {};
+    for (const cand of list) map[cand.ch.key] = cand;
+    return { list, map };
+  }
+
   // Подбор порогов детектора под число повторов, которое указал учитель:
   // перебираем каналы, исходное положение и чувствительность, пока на
   // видео-эталоне не получится ровно столько повторов. Именно эти настройки
@@ -1593,9 +1660,176 @@
     return { v: 1, timesMs, channels };
   }
 
+  // Один вариант настроек детектора: канал, исходное положение и
+  // чувствительность. Кроме основного эталона учителя проверяем, сколько
+  // повторов он насчитывает на принятых учителем видео учеников.
+  function buildRefConfigEntry(cand, dir, scan, isRest, q, applied) {
+    const fit = scoreRefFit(q.cycles, q, scan, {
+      channelScore: cand.score,
+      dirPreferred: isRest,
+      dirPreferredBonus: 0.08,
+      calibrating: true,
+    });
+    return {
+      cand,
+      channel: cand.ch.key,
+      channelLabel: cand.ch.label,
+      threshold: cand.ch.threshold,
+      dir,
+      isRest,
+      scan,
+      q,
+      cycles: applied.cycles,
+      fit,
+      count: applied.count,
+      credible: applied.count > 0 && applied.count === q.cycles.length
+        && isCredibleRefFit(q, applied.cycles),
+      learnedEvaluated: false,
+      learnedCounts: [],
+      learnedSat: 0,
+      learnedSim: 0,
+    };
+  }
+
+  function buildRefConfigEntries(candidates, learnedItems, baseScan, target) {
+    const scans = listRefScans(baseScan || REF_SCAN_DEFAULTS, true);
+    const learnedCands = (learnedItems || []).map((item) => ({
+      reps: Math.round(Number(item.reps) || 0),
+      ...refCandidatesMap(item.series),
+    }));
+    const entries = [];
+    for (const cand of candidates) {
+      const restDir = detectRefDirection(cand.dense.smooth, cand.rr);
+      for (const dir of ['high', 'low']) {
+        const canon = canonicalizeRefSeries(cand.dense.smooth, cand.rr, dir);
+        const isRest = dir === restDir;
+        for (const scan of scans) {
+          const rawCycles = scanRefCyclesNormalized(canon, cand.dense.times, scan);
+          if (!rawCycles.length) continue;
+          const q = evaluateRefCycles(canon, cand.dense.times, rawCycles);
+          if (!q || !q.cycles.length) continue;
+          const applied = applyRefDetector(cand.dense, q.template, dir, scan);
+          const entry = buildRefConfigEntry(cand, dir, scan, isRest, q, applied);
+          // Примеры учеников проверяем только на настройках, которые уже дают
+          // число учителя на эталоне: остальные всё равно не будут выбраны.
+          if (learnedCands.length && applied.count === target) {
+            entry.learnedEvaluated = true;
+            for (const lc of learnedCands) {
+              const lcand = lc.map[entry.channel];
+              if (!lcand) {
+                entry.learnedCounts.push(null);
+                continue;
+              }
+              const la = applyRefDetector(lcand.dense, q.template, dir, scan);
+              const sat = la.count === lc.reps;
+              entry.learnedCounts.push({ count: la.count, sat, simMean: la.simMean });
+              if (sat) {
+                entry.learnedSat += 1;
+                entry.learnedSim += Number.isFinite(la.simMean) ? la.simMean : 0;
+              }
+            }
+          }
+          entries.push(entry);
+        }
+      }
+    }
+    return { entries, learnedCands };
+  }
+
+  function pickRefConfig(entries, target, learnedTotal) {
+    if (!entries || !entries.length) return null;
+    let exactCredible = null;
+    let exactAny = null;
+    let bestFit = null;
+    let bestCredible = null;
+    for (const e of entries) {
+      if (!bestFit || e.fit > bestFit.fit) bestFit = e;
+      if (e.credible && (!bestCredible || e.fit > bestCredible.fit)) bestCredible = e;
+      if (e.count === target) {
+        if (!exactAny || e.fit > exactAny.fit) exactAny = e;
+        if (e.credible && (!exactCredible || e.fit > exactCredible.fit)) exactCredible = e;
+      }
+    }
+    if (!learnedTotal) {
+      // Прежнее поведение без примеров учеников.
+      let chosen = exactCredible || exactAny || bestCredible || bestFit;
+      const exact = chosen.count === target;
+      // Пороги, натянутые на число учителя, могут поймать шум вместо реальных
+      // повторов. Если точное попадание вышло некрасивым, а естественная серия
+      // заметно надёжнее — сохраняем число учителя для показа, но считаем по
+      // проверенной серии (в calibrated.exact будет false).
+      if (exact && !chosen.credible && bestCredible && bestCredible.count !== target
+        && bestCredible.fit > chosen.fit + 0.25) {
+        return { chosen: bestCredible, exact: false };
+      }
+      return { chosen, exact };
+    }
+    const combined = (e) => e.fit + e.learnedSim * 0.15;
+    const pickBest = (list) => list.reduce((best, e) => (
+      !best || combined(e) > combined(best) + 1e-9 ? e : best
+    ), null);
+    const exactEntries = entries.filter((e) => e.count === target && e.learnedEvaluated);
+    const allSat = exactEntries.filter((e) => e.learnedSat === learnedTotal);
+    let chosen = null;
+    if (allSat.length) {
+      // Настройки, которые совпали и с эталоном учителя, и со всеми
+      // принятыми ответами учеников: среди надёжных выбираем самый ровный.
+      const cred = allSat.filter((e) => e.credible);
+      chosen = pickBest(cred.length ? cred : allSat);
+    } else if (exactEntries.length) {
+      chosen = exactEntries.reduce((best, e) => {
+        if (!best) return e;
+        if (e.learnedSat !== best.learnedSat) return e.learnedSat > best.learnedSat ? e : best;
+        if (e.credible !== best.credible) return e.credible ? e : best;
+        return combined(e) > combined(best) + 1e-9 ? e : best;
+      }, null);
+    }
+    if (!chosen) {
+      chosen = exactCredible || exactAny || bestCredible || bestFit;
+      return { chosen, exact: chosen.count === target };
+    }
+    const exact = chosen.count === target;
+    // Если совпавших примеров нет, действует прежнее правило про некрасивую
+    // подгонку; когда примеры учеников совпали — это и есть цель дообучения.
+    if (exact && !chosen.credible && !chosen.learnedSat && bestCredible && bestCredible.count !== target
+      && bestCredible.fit > chosen.fit + 0.25) {
+      return { chosen: bestCredible, exact: false };
+    }
+    return { chosen, exact };
+  }
+
+  function applyRefConfigToProfile(profile, base, chosen, target) {
+    const canon = canonicalizeRefSeries(chosen.cand.dense.smooth, chosen.cand.rr, chosen.dir);
+    const template = chosen.q && chosen.q.template
+      ? chosen.q.template
+      : (buildRefTemplate(canon, chosen.cycles) || profile.template.map(Number));
+    const ch = chosen.cand.ch;
+    const rr = chosen.cand.rr;
+    // achieved — сколько повторов реально насчитает ученический путь
+    // (applyRefDetector) с этими шаблоном, направлением и чувствительностью.
+    const achieved = chosen.count;
+    const out = {
+      ...base,
+      channel: ch.key,
+      channelLabel: ch.label,
+      threshold: ch.threshold,
+      range: [round2(rr.lo), round2(rr.hi)],
+      template: template.map(round3),
+      dir: chosen.dir,
+      scan: normalizeRefScan(chosen.scan),
+      calibrated: {
+        target, achieved, exact: achieved === target, credible: Boolean(chosen.credible),
+      },
+      refSeries: profile.refSeries,
+    };
+    if (Array.isArray(profile.learned) && profile.learned.length) out.learned = profile.learned;
+    return out;
+  }
+
   // Пересобрать профиль под новое число повторов от учителя, используя
-  // сохранённый компактный сигнал эталона. Возвращает null, если сигнала
-  // нет (старый профиль) — тогда сервер просто обновит число.
+  // сохранённый компактный сигнал эталона и принятые учителем ответы учеников
+  // (если они уже есть в профиле). Возвращает null, если сигнала эталона нет
+  // (старый профиль) — тогда сервер просто обновит число.
   function recalibrateReferenceProfile(profile, targetReps) {
     if (!isValidReferenceProfile(profile)) return null;
     const target = Number(targetReps);
@@ -1611,44 +1845,92 @@
     }
     const candidates = buildRefCandidatesFromSeries(profile.refSeries);
     if (!candidates.length) return null;
-    const res = calibrateRefCandidates(candidates, target, {
-      channel: profile.channel,
-      dir: profile.dir === 'low' || profile.dir === 'high' ? profile.dir : null,
-      baseScan: profile.scan || REF_SCAN_DEFAULTS,
-    });
-    if (!res) return null;
-    let chosen = res.exactCredible || res.exactAny || res.bestCredible || res.bestFit;
-    let exact = chosen.count === target;
-    // Пороги, натянутые на число учителя, могут поймать шум вместо реальных
-    // повторов. Если точное попадание вышло некрасивым, а естественная серия
-    // заметно надёжнее — сохраняем число учителя для показа, но считаем по
-    // проверенной серии (в calibrated.exact будет false).
-    if (exact && !chosen.credible && res.bestCredible && res.bestCredible.count !== target
-      && res.bestCredible.fit > chosen.fit + 0.25) {
-      chosen = res.bestCredible;
-      exact = false;
+    const learned = Array.isArray(profile.learned) ? profile.learned : [];
+    const collection = buildRefConfigEntries(candidates, learned, profile.scan || REF_SCAN_DEFAULTS, target);
+    const picked = pickRefConfig(collection.entries, target, collection.learnedCands.length);
+    if (!picked) return null;
+    return applyRefConfigToProfile(profile, base, picked.chosen, target);
+  }
+
+  // Сколько повторов насчитает готовый детектор профиля на произвольном
+  // компактном сигнале (нужно, чтобы проверить пример ученика).
+  function applyProfileDetectorToSeries(profile, seriesValue) {
+    const series = sanitizeRefSeriesInput(seriesValue);
+    if (!series) return null;
+    const { map } = refCandidatesMap(series);
+    const cand = map[profile.channel];
+    if (!cand) return null;
+    const template = Array.isArray(profile.template) ? profile.template.map(Number) : [];
+    const dir = profile.dir === 'low' ? 'low' : 'high';
+    const scan = normalizeRefScan(profile.scan);
+    const applied = applyRefDetector(cand.dense, template, dir, scan);
+    return { count: applied.count, simMean: applied.simMean, coverage: cand.coverage };
+  }
+
+  // Дообучение эталона по ответу ученика, который принял учитель: видео
+  // ученика (компактный сигнал его позы) и зачтённое число сохраняются в
+  // профиле как пример. Детектор пересобирается так, чтобы он давал число
+  // учителя на эталоне и принятое число на примере ученика; если подходящих
+  // настроек нет, пример всё равно запоминается, а прежний детектор не
+  // портится. Исходный объект профиля не меняется.
+  function learnReferenceProfile(profile, seriesValue, acceptedReps) {
+    if (!isValidReferenceProfile(profile)) return null;
+    const repsNum = Number(acceptedReps);
+    if (!Number.isInteger(repsNum) || repsNum <= 0 || repsNum > 9999) return null;
+    const series = sanitizeRefSeriesInput(seriesValue);
+    if (!series) return null;
+    if (!profile.refSeries || !buildRefCandidatesFromSeries(profile.refSeries).length) return null;
+    const base = cloneRefProfile(profile);
+    base.learned = Array.isArray(base.learned) ? base.learned.slice() : [];
+    base.learned.push({ reps: repsNum, series });
+    if (base.learned.length > REF_MAX_LEARNED) {
+      base.learned.splice(0, base.learned.length - REF_MAX_LEARNED);
     }
-    const canon = chosen.canon;
-    const template = chosen.q && chosen.q.template
-      ? chosen.q.template
-      : (buildRefTemplate(canon, chosen.cycles) || profile.template.map(Number));
-    // achieved — сколько повторов реально насчитает ученический путь
-    // (applyRefDetector) с этими шаблоном, направлением и чувствительностью.
-    const achieved = chosen.count;
-    const credible = Boolean(chosen.credible);
+    const learnedList = base.learned;
+    const before = applyProfileDetectorToSeries(profile, series);
+    const target = Math.round(Number(profile.reps) || 0);
+    const currentOnRef = applyProfileDetectorToSeries(profile, profile.refSeries);
+    const currentOk = Boolean(currentOnRef) && currentOnRef.count === target
+      && learnedList.every((item) => {
+        const res = applyProfileDetectorToSeries(profile, item.series);
+        return Boolean(res) && res.count === Math.round(Number(item.reps) || 0);
+      });
+    // Текущий детектор уже считает все примеры как принял учитель — настройки
+    // не трогаем, только запоминаем новый пример.
+    if (currentOk) {
+      return {
+        profile: base,
+        changed: false,
+        satisfied: true,
+        achieved: before ? before.count : null,
+        learnedCount: base.learned.length,
+      };
+    }
+    const candidates = buildRefCandidatesFromSeries(base.refSeries);
+    if (!candidates.length) return null;
+    const collection = buildRefConfigEntries(candidates, learnedList, base.scan || REF_SCAN_DEFAULTS, target);
+    const picked = pickRefConfig(collection.entries, target, collection.learnedCands.length);
+    const chosen = picked ? picked.chosen : null;
+    const newIdx = learnedList.length - 1;
+    const newEval = chosen && chosen.learnedEvaluated ? chosen.learnedCounts[newIdx] : null;
+    if (chosen && chosen.count === target && newEval && newEval.sat) {
+      const updated = applyRefConfigToProfile(base, base, chosen, target);
+      return {
+        profile: updated,
+        changed: true,
+        satisfied: true,
+        achieved: newEval.count,
+        learnedCount: updated.learned.length,
+      };
+    }
+    // Пример не удалось совместить с эталоном учителя — сохраняем его в
+    // профиле, но рабочий детектор оставляем прежним.
     return {
-      ...base,
-      channel: chosen.channel,
-      channelLabel: chosen.cand.ch.label,
-      threshold: chosen.cand.ch.threshold,
-      range: [round2(chosen.cand.rr.lo), round2(chosen.cand.rr.hi)],
-      template: template.map(round3),
-      dir: chosen.dir,
-      scan: normalizeRefScan(chosen.scan),
-      calibrated: {
-        target, achieved, exact: exact && achieved === target, credible,
-      },
-      refSeries: profile.refSeries,
+      profile: base,
+      changed: false,
+      satisfied: Boolean(before && before.count === repsNum),
+      achieved: before ? before.count : null,
+      learnedCount: base.learned.length,
     };
   }
 
@@ -1812,8 +2094,9 @@
   class ReferenceRepCounter {
     constructor(profile) {
       if (!isValidReferenceProfile(profile)) throw new Error('Invalid reference profile');
-      // Только чтение готового эталона учителя: ИИ не учится на видео ученика,
-      // поэтому счётчик получает копию профиля и не меняет исходный объект.
+      // Готовый эталон только читается: подсчёт видео ученика не меняет
+      // профиль. Дообучение идёт отдельно и только по решению учителя
+      // (learnReferenceProfile), поэтому счётчик работает с копией профиля.
       this.profile = cloneRefProfile(profile);
       this.channel = REF_CHANNEL_BY_KEY[this.profile.channel];
       this.tracker = new RefFeatureTracker();
@@ -1986,6 +2269,15 @@
       if (refConf < 0.5) warnings.push('Невысокая уверенность видео-эталона — проверьте результат вручную.');
       if (count > 0 && confidence < 0.5) warnings.push('Низкая уверенность — проверьте результат вручную.');
 
+      // Компактный сигнал этого видео (все выраженные каналы движения):
+      // нужен только серверу, если учитель примет ручное число ученика и ИИ
+      // дообучится на его выполнении. Сам подсчёт профиль не меняет.
+      let series = null;
+      if (total >= 2 && coverage >= 0.15) {
+        const seriesCandidates = buildRefCandidatesFromSamples(this.samples);
+        if (seriesCandidates.length) series = buildRefSeriesPayload(this.samples, seriesCandidates);
+      }
+
       const result = {
         status,
         reason,
@@ -2011,6 +2303,7 @@
           candidates: candidate,
           rejected,
         },
+        series,
       };
       this._result = result;
       return result;
@@ -2171,5 +2464,6 @@
     analyzeReferenceSequence,
     analyzeWithReference,
     recalibrateReferenceProfile,
+    learnReferenceProfile,
   };
 });

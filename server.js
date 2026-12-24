@@ -402,6 +402,22 @@ function parseRefProfile(value) {
   // отбрасываем его, чтобы профиль не потерялся целиком.
   const refSeries = obj.refSeries != null ? parseRefSeries(obj.refSeries) : null;
   const calibrated = obj.calibrated != null ? parseRefCalibrated(obj.calibrated) : null;
+  // Принятые учителем выполнения учеников: компактный сигнал позы + число,
+  // которое учитель зачёл. Битые примеры пропускаем поштучно, чтобы профиль
+  // не терялся целиком; старые профили без learned остаются рабочими.
+  let learned = null;
+  if (Array.isArray(obj.learned) && obj.learned.length) {
+    const list = [];
+    for (const item of obj.learned.slice(-16)) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const lreps = Number(item.reps);
+      if (!Number.isInteger(lreps) || lreps < 0 || lreps > 9999) continue;
+      const lseries = parseRefSeries(item.series);
+      if (!lseries) continue;
+      list.push({ reps: lreps, series: lseries });
+    }
+    if (list.length) learned = list;
+  }
   const channelLabel = cleanText(obj.channelLabel, 60);
   const thresholdNum = Number(obj.threshold);
   const profile = {
@@ -422,6 +438,7 @@ function parseRefProfile(value) {
   if (scan) profile.scan = scan;
   if (refSeries) profile.refSeries = refSeries;
   if (calibrated) profile.calibrated = calibrated;
+  if (learned) profile.learned = learned;
   if (!RepCounter.isValidReferenceProfile(profile)) return null;
   return profile;
 }
@@ -474,9 +491,11 @@ function getTaskExercises(task) {
     const aiEnabled = row.ai_enabled === undefined || row.ai_enabled === null ? true : Boolean(row.ai_enabled);
     const hasRefVideo = refFileExists(row.ref_video);
     const aiProfile = hasRefVideo ? parseRefProfile(row.ai_profile) : null;
-    // Компактный сигнал эталона нужен только серверу для пересборки
-    // детектора под число учителя — ученикам и в списки заданий его не шлём.
+    // Компактные сигналы эталона и принятых работ учеников нужны только
+    // серверу для пересборки/дообучения детектора — ученикам и в списки
+    // заданий их не шлём.
     if (aiProfile && aiProfile.refSeries) delete aiProfile.refSeries;
+    if (aiProfile && aiProfile.learned) delete aiProfile.learned;
     list.push({
       key: `custom:${row.id}`,
       id: row.id,
@@ -619,6 +638,7 @@ function submissionAiFromRow(row) {
     analyzedAt: row.ai_analyzed_at || null,
     reviewed: Boolean(row.ai_reviewed),
     corrected: Boolean(row.ai_corrected),
+    learned: Boolean(row.ai_learned),
   };
 }
 
@@ -626,12 +646,13 @@ function withoutAiColumns(row) {
   const {
     ai_status, ai_exercise, ai_count, ai_confidence, ai_reason, ai_warnings,
     ai_model, ai_duration_ms, ai_analyzed_at, ai_reviewed, ai_corrected,
+    ai_learned, ai_series,
     ...rest
   } = row;
   return rest;
 }
 
-const AI_COLUMNS_SQL = 'ai_status, ai_exercise, ai_count, ai_confidence, ai_reason, ai_warnings, ai_model, ai_duration_ms, ai_analyzed_at, ai_reviewed, ai_corrected';
+const AI_COLUMNS_SQL = 'ai_status, ai_exercise, ai_count, ai_confidence, ai_reason, ai_warnings, ai_model, ai_duration_ms, ai_analyzed_at, ai_reviewed, ai_corrected, ai_learned';
 
 function readAiMeta(body) {
   const status = cleanText(body.aiStatus, 16).toLowerCase();
@@ -685,6 +706,25 @@ function readAiMeta(body) {
       durationMs,
     },
   };
+}
+
+// Компактный сигнал позы видео ученика (для дообучения по решению учителя).
+// Приходит необязательным полем multipart-формы; битый или слишком большой
+// сигнал отклоняем, чтобы не тащить мусор в базу.
+function readAiSeries(body) {
+  const raw = body && body.aiSeries;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return { series: null };
+  let obj = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch (err) {
+      return { error: 'ИИ передал некорректный сигнал позы' };
+    }
+  }
+  const series = parseRefSeries(obj);
+  if (!series) return { error: 'ИИ передал некорректный сигнал позы' };
+  return { series };
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,18 +1252,55 @@ app.post('/api/teacher/review/:id', requireAuth, requireTeacher, (req, res) => {
     }
   }
 
+  // Учитель зачёл ответ ученика — ИИ считает это число правильным и учится
+  // на выполненном видео: компактный сигнал позы сохраняется в профиле
+  // упражнения, а детектор пересобирается под эталон учителя и этот пример.
+  // Сдача без сигнала (старый клиент) или не-эталонное упражнение профиль не
+  // меняют; ошибки дообучения не должны мешать проверке сдачи.
+  let aiLearned = 0;
+  let aiLearnedSatisfied = false;
+  if (status === 'approved' && resultValue != null && Number(resultValue) > 0
+    && submission.ai_series && submission.ai_exercise === 'reference') {
+    const match = /^custom:(\d+)$/.exec(String(submission.exercise || ''));
+    if (match) {
+      const exRow = db.prepare(`
+        SELECT te.* FROM task_exercises te JOIN tasks t ON t.id = te.task_id
+        WHERE te.id = ? AND t.teacher_id = ?
+      `).get(Number(match[1]), req.user.id);
+      if (exRow && exRow.ai_enabled !== 0 && refFileExists(exRow.ref_video)) {
+        const profile = parseRefProfile(exRow.ai_profile);
+        if (profile && profile.refSeries && typeof RepCounter.learnReferenceProfile === 'function') {
+          try {
+            const outcome = RepCounter.learnReferenceProfile(profile, submission.ai_series, resultValue);
+            if (outcome && outcome.profile) {
+              const nextProfile = parseRefProfile(outcome.profile);
+              if (nextProfile) {
+                db.prepare('UPDATE task_exercises SET ai_profile = ?, ai_profile_at = ? WHERE id = ?')
+                  .run(JSON.stringify(nextProfile), localDateTime(), exRow.id);
+                aiLearned = 1;
+                aiLearnedSatisfied = Boolean(outcome.satisfied);
+              }
+            }
+          } catch (err) { /* дообучение не должно мешать проверке сдачи */ }
+        }
+      }
+    }
+  }
+
   db.prepare(`
     UPDATE submissions
     SET status = ?, score = ?, teacher_comment = ?, result_value = ?,
-        ai_reviewed = ?, ai_corrected = ?, reviewed_at = ?
+        ai_reviewed = ?, ai_corrected = ?, ai_learned = ?, reviewed_at = ?
     WHERE id = ?
-  `).run(status, score, comment || null, resultValue, aiReviewed, aiCorrected, localDateTime(), id);
+  `).run(status, score, comment || null, resultValue, aiReviewed, aiCorrected, aiLearned, localDateTime(), id);
 
   return res.json({
     ok: true,
     resultValue,
     aiReviewed: Boolean(aiReviewed),
     aiCorrected: Boolean(aiCorrected),
+    aiLearned: Boolean(aiLearned),
+    aiLearnedSatisfied: Boolean(aiLearnedSatisfied),
   });
 });
 
@@ -1489,10 +1566,10 @@ app.get('/api/student/today', requireAuth, requireStudent, (req, res) => {
   });
 });
 
-// Сдача видео учеником. Важно: ИИ учится только на видео-эталоне учителя —
-// здесь профиль эталона (task_exercises.ai_profile) только читается, но никогда
-// не пересчитывается и не меняется; ручная правка числа учеником сохраняется
-// лишь как его результат (result_value) и на эталон не влияет.
+// Сдача видео учеником. Сама сдача не меняет эталон: профиль
+// (task_exercises.ai_profile) только читается, ученик не может его
+// перекалибровать. Компактный сигнал позы сохраняется вместе со сдачей и
+// используется для дообучения только после того, как учитель зачтёт ответ.
 app.post('/api/student/submissions', requireAuth, requireStudent, handleUpload, (req, res) => {
   const cleanup = (status, message) => {
     removeUploaded(req.file);
@@ -1523,6 +1600,8 @@ app.post('/api/student/submissions', requireAuth, requireStudent, handleUpload, 
   const aiResult = readAiMeta(req.body);
   if (aiResult.error) return cleanup(400, aiResult.error);
   let ai = aiResult.meta;
+  const aiSeriesResult = readAiSeries(req.body);
+  if (aiSeriesResult.error) return cleanup(400, aiSeriesResult.error);
   // Свои упражнения: ИИ работает только по эталону учителя. Если учитель
   // отключил ИИ или ещё не загрузил видео-эталон — фиксируем ручную проверку,
   // что бы ни прислал клиент (например, старая закэшированная страница).
@@ -1548,11 +1627,15 @@ app.post('/api/student/submissions', requireAuth, requireStudent, handleUpload, 
     }
   }
 
+  // Сигнал позы имеет смысл только для подсчёта по эталону своего упражнения.
+  const aiSeries = ai && ai.status === 'ok' && ai.exercise === 'reference' && !exerciseMeta.builtin
+    ? aiSeriesResult.series : null;
+
   const result = db.prepare(`
     INSERT INTO submissions (student_id, task_id, exercise, exercise_name, exercise_unit, exercise_icon, exercise_norm,
       video_path, result_value, student_comment, status, created_at,
-      ai_status, ai_exercise, ai_count, ai_confidence, ai_reason, ai_warnings, ai_model, ai_duration_ms, ai_analyzed_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ai_status, ai_exercise, ai_count, ai_confidence, ai_reason, ai_warnings, ai_model, ai_duration_ms, ai_analyzed_at, ai_series)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     req.user.id, task.id, exercise, exerciseMeta.label, exerciseMeta.unit, exerciseMeta.icon, exerciseMeta.norm,
     req.file.filename, resultValue, comment || null, localDateTime(),
@@ -1565,6 +1648,7 @@ app.post('/api/student/submissions', requireAuth, requireStudent, handleUpload, 
     ai ? ai.model : null,
     ai ? ai.durationMs : null,
     ai ? localDateTime() : null,
+    aiSeries ? JSON.stringify(aiSeries) : null,
   );
 
   return res.status(201).json({ id: Number(result.lastInsertRowid), ok: true });
