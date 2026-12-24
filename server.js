@@ -1489,6 +1489,10 @@ app.get('/api/student/today', requireAuth, requireStudent, (req, res) => {
   });
 });
 
+// Сдача видео учеником. Важно: ИИ учится только на видео-эталоне учителя —
+// здесь профиль эталона (task_exercises.ai_profile) только читается, но никогда
+// не пересчитывается и не меняется; ручная правка числа учеником сохраняется
+// лишь как его результат (result_value) и на эталон не влияет.
 app.post('/api/student/submissions', requireAuth, requireStudent, handleUpload, (req, res) => {
   const cleanup = (status, message) => {
     removeUploaded(req.file);

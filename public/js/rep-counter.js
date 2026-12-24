@@ -832,6 +832,21 @@
     return true;
   }
 
+  // Профиль эталона — данные только из видео учителя. Перед подсчётом у
+  // ученика делаем личную копию: анализ чужого видео не должен (и не сможет)
+  // изменить эталон, даже если что-то попытается дописать поле в профиль.
+  function cloneRefProfile(profile) {
+    try {
+      return JSON.parse(JSON.stringify(profile));
+    } catch (err) {
+      return {
+        ...profile,
+        template: profile.template.slice(),
+        range: profile.range.slice(),
+      };
+    }
+  }
+
   function normalizeRefScan(value) {
     const s = value && typeof value === 'object' ? value : {};
     const num = (v, min, max, def) => {
@@ -1747,8 +1762,10 @@
   class ReferenceRepCounter {
     constructor(profile) {
       if (!isValidReferenceProfile(profile)) throw new Error('Invalid reference profile');
-      this.profile = profile;
-      this.channel = REF_CHANNEL_BY_KEY[profile.channel];
+      // Только чтение готового эталона учителя: ИИ не учится на видео ученика,
+      // поэтому счётчик получает копию профиля и не меняет исходный объект.
+      this.profile = cloneRefProfile(profile);
+      this.channel = REF_CHANNEL_BY_KEY[this.profile.channel];
       this.tracker = new RefFeatureTracker();
       this.samples = [];
       this.totalFrames = 0;
