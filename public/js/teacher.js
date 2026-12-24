@@ -640,6 +640,16 @@ const Teacher = {
     const refAiReps = profile
       ? (profile.aiReps != null && Number.isFinite(Number(profile.aiReps)) ? Number(profile.aiReps) : refReps)
       : 0;
+    const rawCal = profile && profile.calibrated && typeof profile.calibrated === 'object'
+      ? profile.calibrated : null;
+    const refCal = rawCal
+      ? {
+        exact: Boolean(rawCal.exact),
+        credible: Boolean(rawCal.credible),
+        target: Number(rawCal.target) || 0,
+        achieved: Number(rawCal.achieved) || 0,
+      }
+      : null;
     const info = {
       key,
       refVideo: Boolean(row.hasRefVideo),
@@ -647,6 +657,7 @@ const Teacher = {
       refReps,
       refAiReps,
       refConf: profile && profile.confidence != null ? Math.round(Number(profile.confidence) * 100) : null,
+      refCal,
       refUrl,
       copyFrom: row.copyFromId || null,
       copyOk: Boolean(row.copyFromId && row.hasRefVideo && profile),
@@ -662,6 +673,9 @@ const Teacher = {
       info.refOk ? `data-ref-reps="${info.refReps}"` : '',
       info.refOk ? `data-ref-ai-reps="${info.refAiReps}"` : '',
       info.refConf != null ? `data-ref-conf="${info.refConf}"` : '',
+      info.refOk && info.refCal
+        ? `data-ref-cal="${info.refCal.exact ? 'exact' : 'off'}:${info.refCal.credible ? '1' : '0'}:${info.refCal.achieved}"`
+        : '',
       info.refUrl ? `data-ref-url="${esc(info.refUrl)}"` : '',
       info.copyFrom ? `data-copy-from="${info.copyFrom}"` : '',
       info.copyOk ? 'data-copy-ok="1"' : '',
@@ -743,12 +757,24 @@ const Teacher = {
     if (info.refOk) {
       const ai = info.refAiReps != null ? info.refAiReps : info.refReps;
       const manual = ai !== info.refReps;
+      const cal = info.refCal || null;
       const saved = manual
         ? `Видео-эталон загружено: в видео ${info.refReps} ${word(info.refReps)} (указал учитель; ИИ насчитал ${ai}${conf(info.refConf)}).`
         : `Видео-эталон загружено: в видео ${info.refReps} ${word(info.refReps)}${conf(info.refConf)}.`;
-      const hint = manual
-        ? `ИИ насчитал ${ai} ${word(ai)}, но сохранено число учителя. Можно исправить и сохранить задание.`
-        : `ИИ насчитал ${ai} ${word(ai)}; если ошибся — исправьте число и сохраните задание.`;
+      let hint;
+      if (manual && cal) {
+        if (cal.exact && cal.credible) {
+          hint = `ИИ насчитал ${ai} ${word(ai)}, но сохранено число учителя. Детектор для учеников настроен под ${info.refReps} ${word(info.refReps)} — можно изменить число и сохранить задание.`;
+        } else if (cal.exact) {
+          hint = `ИИ насчитал ${ai} ${word(ai)}, сохранено число учителя. Детектор настроен под ${info.refReps} ${word(info.refReps)}, но серия повторов получилась неровной — проверяйте учеников внимательнее.`;
+        } else {
+          hint = `ИИ насчитал ${ai} ${word(ai)}, сохранено число учителя ${info.refReps}. Точно настроить детектор не удалось (ИИ находит ${cal.achieved}) — проверяйте результаты учеников вручную.`;
+        }
+      } else if (manual) {
+        hint = `ИИ насчитал ${ai} ${word(ai)}, но сохранено число учителя. Чтобы ИИ подстроил подсчёт у учеников, загрузите видео-эталон заново.`;
+      } else {
+        hint = `ИИ насчитал ${ai} ${word(ai)}; если ошибся — исправьте число и сохраните задание: детектор для учеников настроится под него.`;
+      }
       return `<div class="custom-ai__status custom-ai__status--ok">${icon('check')} <span>${esc(saved)}</span>
           ${info.refUrl ? `<a class="custom-ai__link" href="${esc(info.refUrl)}" target="_blank" rel="noopener">${icon('play')} Смотреть</a>` : ''}</div>
         ${countField(info.refReps, hint)}
@@ -766,7 +792,7 @@ const Teacher = {
         <div class="custom-ai__file"><span class="muted small">Заменить видео-эталон:</span> ${fileInput('Заменить видео-эталон')}</div>`;
     }
     return `<div class="custom-ai__file">${fileInput('Видео-эталон упражнения')}</div>
-      <p class="field-hint">Короткое видео (5–30 с), как выполнять упражнение: человек в кадре целиком. ИИ разберёт движение и будет считать такие же повторы у учеников. Сколько повторов/подходов было в видео, вы сможете указать сами — ИИ только предложит своё число.</p>`;
+      <p class="field-hint">Короткое видео (5–30 с), как выполнять упражнение: человек в кадре целиком. ИИ разберёт движение и будет считать такие же повторы у учеников. Сколько повторов/подходов было в видео, вы сможете указать сами — ИИ только предложит своё число, а затем подстроит подсчёт у учеников под ваше.</p>`;
   },
 
   updateRowRef(row) {
@@ -778,6 +804,15 @@ const Teacher = {
     const copyAiReps = row.dataset.copyAiReps != null && row.dataset.copyAiReps !== ''
       ? Number(row.dataset.copyAiReps) : copyReps;
     const profileConf = row.dataset.refConf ? Number(row.dataset.refConf) : null;
+    let refCal = null;
+    if (row.dataset.refCal) {
+      const parts = row.dataset.refCal.split(':');
+      refCal = {
+        exact: parts[0] === 'exact',
+        credible: parts[1] === '1',
+        achieved: Number(parts[2]) || 0,
+      };
+    }
     const info = {
       key: row.dataset.refKey,
       refVideo: row.dataset.refVideo === '1',
@@ -785,6 +820,7 @@ const Teacher = {
       refReps: profileReps,
       refAiReps: profileAiReps,
       refConf: profileConf,
+      refCal,
       refUrl: row.dataset.refUrl || '',
       copyFrom: row.dataset.copyFrom ? Number(row.dataset.copyFrom) : null,
       copyOk: row.dataset.copyOk === '1',

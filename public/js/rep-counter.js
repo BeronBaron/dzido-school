@@ -565,6 +565,29 @@
   const REF_CHANNEL_BY_KEY = {};
   for (const ch of REF_CHANNELS) REF_CHANNEL_BY_KEY[ch.key] = ch;
   const REF_TEMPLATE_LEN = 32;
+  // Параметры поиска циклов повтора. Пороги заданы долями устойчивого
+  // диапазона канала (5–95% квантили), а не абсолютными значениями, чтобы
+  // работать при любом росте, ракурсе и расстоянии до камеры.
+  const REF_SCAN_DEFAULTS = {
+    lowFrac: 0.32,
+    highFrac: 0.68,
+    minPhaseMs: 70,
+    minIntervalMs: 220,
+    endPartial: 0.6,
+  };
+  // Сетка для подстройки под число повторов, которое указал учитель.
+  // highFrac ближе к 0.5 и lowFrac ближе к 0.45 — чувствительнее (больше
+  // повторов), дальше от середины — строже (меньше повторов).
+  const REF_SCAN_GRID = {
+    lowFrac: [0.08, 0.14, 0.20, 0.26, 0.32, 0.38, 0.44],
+    highFrac: [0.46, 0.50, 0.54, 0.58, 0.62, 0.66, 0.68, 0.72, 0.76, 0.80, 0.86],
+    minIntervalMs: [140, 180, 220, 280, 360],
+  };
+  const REF_MAX_SERIES_POINTS = 360;
+  // Минимальная корреляция формы повтора с шаблоном. Порог невысокий:
+  // на тёмных/далёких видео поза шумит, и реальный повтор может совпасть по
+  // форме лишь частично. Совсем непохожие циклы (случайный шум) отсекаются.
+  const REF_MATCH_MIN = 0.35;
   const REF_ANGLE_TRIPLES = {
     knee: [[LM.L_HIP, LM.L_KNEE, LM.L_ANKLE], [LM.R_HIP, LM.R_KNEE, LM.R_ANKLE]],
     elbow: [[LM.L_SHOULDER, LM.L_ELBOW, LM.L_WRIST], [LM.R_SHOULDER, LM.R_ELBOW, LM.R_WRIST]],
@@ -783,8 +806,7 @@
   }
 
   function isValidReferenceProfile(profile) {
-    return Boolean(
-      profile
+    if (!(profile
       && Number(profile.v) === 1
       && REF_CHANNEL_BY_KEY[profile.channel]
       && Array.isArray(profile.template)
@@ -794,8 +816,775 @@
       && profile.range.length === 2
       && Number.isFinite(Number(profile.range[0]))
       && Number.isFinite(Number(profile.range[1]))
-      && Number(profile.range[1]) > Number(profile.range[0]),
-    );
+      && Number(profile.range[1]) > Number(profile.range[0]))) return false;
+    if (profile.dir != null && profile.dir !== 'high' && profile.dir !== 'low') return false;
+    if (profile.scan != null) {
+      const s = profile.scan;
+      const low = Number(s && s.lowFrac);
+      const high = Number(s && s.highFrac);
+      if (!Number.isFinite(low) || !Number.isFinite(high) || !(high > low)) return false;
+    }
+    if (profile.refSeries != null) {
+      const series = profile.refSeries;
+      if (!series || !Array.isArray(series.timesMs) || series.timesMs.length < 2
+        || !series.channels || typeof series.channels !== 'object') return false;
+    }
+    return true;
+  }
+
+  function normalizeRefScan(value) {
+    const s = value && typeof value === 'object' ? value : {};
+    const num = (v, min, max, def) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? clamp(n, min, max) : def;
+    };
+    let lowFrac = num(s.lowFrac, 0.02, 0.48, REF_SCAN_DEFAULTS.lowFrac);
+    let highFrac = num(s.highFrac, 0.52, 0.98, REF_SCAN_DEFAULTS.highFrac);
+    if (!(highFrac > lowFrac + 0.04)) {
+      lowFrac = REF_SCAN_DEFAULTS.lowFrac;
+      highFrac = REF_SCAN_DEFAULTS.highFrac;
+    }
+    return {
+      lowFrac: round3(lowFrac),
+      highFrac: round3(highFrac),
+      minPhaseMs: Math.round(num(s.minPhaseMs, 20, 500, REF_SCAN_DEFAULTS.minPhaseMs)),
+      minIntervalMs: Math.round(num(s.minIntervalMs, 100, 2000, REF_SCAN_DEFAULTS.minIntervalMs)),
+      endPartial: round2(num(s.endPartial, 0.3, 0.95, REF_SCAN_DEFAULTS.endPartial)),
+    };
+  }
+
+  // Исходное положение упражнения: у приседаний/отжиманий/подтягиваний
+  // «покой» — верх диапазона (стоя/вис), а у подъёмов рук, подъёмов корпуса
+  // и разведений — низ. Направление важно не только для формы шаблона: если
+  // перепутать покой и рабочую фазу, у ученика, который начинает ролик из
+  // исходного положения, первый повтор потеряется на краю записи.
+  // Поэтому смотрим, где человек проводит больше времени (между повторами
+  // обычно возвращаются в покой) и в каком положении начинается/кончается
+  // ролик. Раньше края имели слишком большой вес, и на записи, начатой из
+  // приседа, направление переворачивалось.
+  function detectRefDirection(smooth, rr) {
+    const n = smooth && smooth.length ? smooth.length : 0;
+    if (!n || !(rr.range > 1e-9)) return 'high';
+    const range = Math.max(1e-9, rr.range);
+    const edge = Math.max(1, Math.min(8, Math.round(n * 0.08)));
+    let start = 0;
+    let end = 0;
+    let hi = 0;
+    let lo = 0;
+    for (let i = 0; i < n; i += 1) {
+      const u = clamp((smooth[i] - rr.lo) / range, -0.25, 1.25);
+      if (i < edge) start += u;
+      if (i >= n - edge) end += u;
+      if (u >= 0.62) hi += 1;
+      else if (u <= 0.38) lo += 1;
+    }
+    const edgeAvg = clamp((start / edge + end / edge) / 2, 0, 1);
+    const hold = hi + lo > 0 ? (hi - lo) / (hi + lo) : 0;
+    // Покой сверху (направление 'high'): края у верхнего порога и больше
+    // времени в верхней части диапазона.
+    const restHigh = edgeAvg * 0.35 + (hold * 0.5 + 0.5) * 0.65;
+    return restHigh >= 0.5 ? 'high' : 'low';
+  }
+
+  // Приводим ряд к каноническому виду: «покой» — сверху (≈1), рабочая
+  // фаза — снизу (≈0). Для упражнений с низким исходным положением просто
+  // зеркалим сигнал, и дальше вся логика (пороги, шаблон, сверка) общая.
+  function canonicalizeRefSeries(smooth, rr, dir) {
+    const range = Math.max(1e-9, rr.range);
+    return smooth.map((v) => {
+      const u = (v - rr.lo) / range;
+      return dir === 'low' ? 1 - u : u;
+    });
+  }
+
+  // Поиск циклов «покой → рабочая фаза → покой» с поддержкой неполных
+  // циклов в начале и конце видео (ролик часто начинается уже в движении
+  // или обрывается, когда ученик возвращается в исходное положение).
+  function scanRefCyclesNormalized(canon, times, scanInput) {
+    const scan = normalizeRefScan(scanInput);
+    const { lowFrac, highFrac, minPhaseMs, minIntervalMs, endPartial } = scan;
+    const cycles = [];
+    const n = canon.length;
+    let phase = 'unknown';
+    let startIdx = null;
+    let startPartial = false;
+    let lowStartIdx = null;
+    let lowMinIdx = null;
+    let midIdx = null;
+    let lastEndT = -1e12;
+    for (let i = 0; i < n; i += 1) {
+      const v = canon[i];
+      const t = times[i];
+      if (phase === 'unknown') {
+        if (v <= lowFrac) {
+          phase = 'low';
+          lowStartIdx = i;
+          lowMinIdx = i;
+          // Видео началось на середине спуска: начало повтора осталось за
+          // кадром, но рабочая фаза и возврат в исходное положение видны.
+          // Если же ролик сразу начинается в нижней точке, повтор тоже уже
+          // идёт: засчитываем подъём из этой точки в исходное положение как
+          // первый (неполный) повтор — иначе он потеряется.
+          startIdx = midIdx;
+          startPartial = midIdx != null;
+        } else if (v >= highFrac) {
+          phase = 'high';
+          startIdx = i;
+          startPartial = false;
+          midIdx = null;
+        } else if (midIdx == null) {
+          midIdx = i;
+        }
+      } else if (phase === 'high') {
+        if (v <= lowFrac) {
+          phase = 'low';
+          lowStartIdx = i;
+          lowMinIdx = i;
+          // Если до спуска было долгое стояние/пауза в исходном положении,
+          // цикл начинается с последнего кадра у верхнего порога, а не с
+          // первого: иначе пауза растягивает шаблон и портит сравнение.
+          if (!startPartial && startIdx != null) {
+            let k = i - 1;
+            while (k > startIdx && canon[k] < highFrac) k -= 1;
+            if (k >= startIdx && canon[k] >= highFrac) startIdx = k;
+          }
+        }
+      } else if (phase === 'low') {
+        if (lowMinIdx != null && v < canon[lowMinIdx]) lowMinIdx = i;
+        if (v >= highFrac) {
+          const lowMs = t - times[lowStartIdx];
+          const intervalMs = t - lastEndT;
+          let cycStart = startIdx;
+          let cycPartial = startPartial;
+          if (cycStart == null && lowMinIdx != null) {
+            // Ролик начался уже в рабочей фазе: начало повтора — самая
+            // нижняя точка до подъёма в исходное положение.
+            cycStart = lowMinIdx;
+            cycPartial = true;
+          }
+          if (cycStart != null && lowMs >= minPhaseMs && intervalMs >= minIntervalMs) {
+            cycles.push({
+              startIdx: cycStart, lowIdx: lowStartIdx, endIdx: i,
+              partialStart: cycPartial, partialEnd: false,
+            });
+            lastEndT = t;
+          }
+          phase = 'high';
+          startIdx = i;
+          startPartial = false;
+          lowMinIdx = null;
+        }
+      }
+    }
+    // Видео обрывается, пока человек возвращается в исходное положение.
+    // Если возврат уже прошёл большую часть пути — повтор засчитываем.
+    if (phase === 'low' && startIdx != null && lowStartIdx != null && endPartial > 0) {
+      const lastIdx = n - 1;
+      let minV = Infinity;
+      for (let k = lowStartIdx; k < n; k += 1) {
+        if (canon[k] < minV) minV = canon[k];
+      }
+      const lastV = canon[lastIdx];
+      const span = highFrac - minV;
+      const rise = lastV - minV;
+      const lowMs = times[lastIdx] - times[lowStartIdx];
+      const intervalMs = times[lastIdx] - lastEndT;
+      const rising = lastIdx === 0 || lastV >= canon[lastIdx - 1] - 1e-6;
+      if (span > 1e-6 && rise / span >= endPartial && (rising || lastV >= highFrac * 0.85)
+        && lowMs >= minPhaseMs && intervalMs >= minIntervalMs) {
+        cycles.push({
+          startIdx, lowIdx: lowStartIdx, endIdx: lastIdx,
+          partialStart: startPartial, partialEnd: true,
+        });
+      }
+    }
+    return cycles;
+  }
+
+  function scanRefCyclesFromRaw(smooth, times, rr, dir, scanInput) {
+    const scan = normalizeRefScan(scanInput);
+    const canon = canonicalizeRefSeries(smooth, rr, dir);
+    return { scan, canon, cycles: scanRefCyclesNormalized(canon, times, scan) };
+  }
+
+  function buildRefTemplate(canon, cycles) {
+    if (!Array.isArray(cycles) || !cycles.length) return null;
+    // Для шаблона берём полные циклы; обрезанный край видео не должен
+    // растягивать форму повтора. Если полных нет — хотя бы не финальный обрез.
+    let source = cycles.filter((c) => !c.partialStart && !c.partialEnd);
+    if (!source.length) source = cycles.filter((c) => !c.partialEnd);
+    if (!source.length) source = cycles;
+    const mats = source.map((c) => resampleRefSegment(canon, c.startIdx, c.endIdx, REF_TEMPLATE_LEN, 0, 1));
+    const template = [];
+    for (let k = 0; k < REF_TEMPLATE_LEN; k += 1) {
+      const vals = mats.map((m) => m[k]).sort((a, b) => a - b);
+      template.push(round3(refQuantile(vals, 0.5)));
+    }
+    return template;
+  }
+
+  function fallbackRefTemplate(canon) {
+    let minIdx = 0;
+    let maxIdx = 0;
+    for (let i = 1; i < canon.length; i += 1) {
+      if (canon[i] < canon[minIdx]) minIdx = i;
+      if (canon[i] > canon[maxIdx]) maxIdx = i;
+    }
+    const halfLen = REF_TEMPLATE_LEN / 2 + 1;
+    const half = minIdx < maxIdx
+      ? resampleRefSegment(canon, minIdx, maxIdx, halfLen, 0, 1).reverse()
+      : resampleRefSegment(canon, maxIdx, minIdx, halfLen, 0, 1);
+    return half.concat(half.slice(1, REF_TEMPLATE_LEN - halfLen + 1).reverse());
+  }
+
+  function templateValueAt(template, t) {
+    const len = template.length;
+    if (!len) return 0;
+    const pos = clamp(t, 0, 1) * (len - 1);
+    const i0 = Math.floor(pos);
+    const i1 = Math.min(len - 1, i0 + 1);
+    const frac = pos - i0;
+    return template[i0] + (template[i1] - template[i0]) * frac;
+  }
+
+  // Неполный повтор на краю видео (начали спуск до старта записи или
+  // обрезали возврат) короче полного шаблона. Чтобы честно сравнить форму,
+  // берём из шаблона только тот участок фазы, который попал в кадр.
+  function partialTemplateBounds(template, cycle, canon) {
+    const len = template.length;
+    const midT = 0.5;
+    const bottom = templateValueAt(template, midT);
+    let a = 0;
+    let b = 1;
+    if (cycle.partialStart) {
+      const v0 = canon[cycle.startIdx];
+      const top = template[0];
+      if (v0 >= top) a = 0;
+      else if (v0 <= bottom) a = midT;
+      else {
+        let prevT = 0;
+        let prevV = top;
+        const lastK = Math.floor((len - 1) / 2);
+        for (let k = 1; k <= lastK; k += 1) {
+          const t = k / (len - 1);
+          const val = templateValueAt(template, t);
+          if (val <= v0) {
+            a = prevV === val ? t : prevT + (t - prevT) * ((prevV - v0) / (prevV - val));
+            break;
+          }
+          prevT = t;
+          prevV = val;
+        }
+        a = clamp(a, 0, midT);
+      }
+    }
+    if (cycle.partialEnd) {
+      const v1 = canon[cycle.endIdx];
+      const top = template[len - 1];
+      if (v1 >= top) b = 1;
+      else if (v1 <= bottom) b = midT;
+      else {
+        let prevT = midT;
+        let prevV = bottom;
+        for (let k = Math.floor((len - 1) / 2) + 1; k < len; k += 1) {
+          const t = k / (len - 1);
+          const val = templateValueAt(template, t);
+          if (val >= v1) {
+            b = prevV === val ? t : prevT + (t - prevT) * ((v1 - prevV) / (val - prevV));
+            break;
+          }
+          prevT = t;
+          prevV = val;
+        }
+        b = clamp(b, midT, 1);
+      }
+    }
+    if (!(b > a + 0.08)) return { a: 0, b: 1 };
+    return { a, b };
+  }
+
+  function templateForRefCycle(template, cycle, canon) {
+    if (!cycle.partialStart && !cycle.partialEnd) return template;
+    const { a, b } = partialTemplateBounds(template, cycle, canon);
+    const out = [];
+    for (let k = 0; k < REF_TEMPLATE_LEN; k += 1) {
+      out.push(templateValueAt(template, a + ((b - a) * k) / (REF_TEMPLATE_LEN - 1)));
+    }
+    return out;
+  }
+
+  function refCv(values) {
+    if (!Array.isArray(values) || values.length < 2) return null;
+    const mean = values.reduce((a, b) => a + b, 0) / values.length;
+    if (!(mean > 1e-9)) return null;
+    const variance = values.reduce((a, b) => a + (b - mean) ** 2, 0) / values.length;
+    return Math.sqrt(variance) / mean;
+  }
+
+  // Оценка того, насколько найденные циклы похожи на настоящие повторы:
+  // среднее и «худшее» совпадение с шаблоном, ровность темпа и амплитуд.
+  // По ней ИИ выбирает канал и чувствительность, а не по одному размаху.
+  // Циклы, форма которых не совпала с общей (случайный шум, ложный подъём),
+  // отбрасываются: иначе они попадают в число повторов эталона.
+  function evaluateRefCycles(canon, times, cycles) {
+    if (!Array.isArray(cycles) || !cycles.length) return null;
+    let template = buildRefTemplate(canon, cycles);
+    if (!template) return null;
+    const scoreOne = (c, tpl) => {
+      const seg = resampleRefSegment(canon, c.startIdx, c.endIdx, REF_TEMPLATE_LEN, 0, 1);
+      return pearsonRef(seg, templateForRefCycle(tpl, c, canon));
+    };
+    const allSims = cycles.map((c) => scoreOne(c, template));
+    const passIdx = [];
+    for (let i = 0; i < cycles.length; i += 1) {
+      if (allSims[i] >= REF_MATCH_MIN) passIdx.push(i);
+    }
+    if (!passIdx.length) return null;
+    let kept = passIdx.map((i) => cycles[i]);
+    let sims = passIdx.map((i) => allSims[i]);
+    let rejected = cycles.length - kept.length;
+    if (rejected > 0) {
+      const tpl2 = buildRefTemplate(canon, kept);
+      if (tpl2) {
+        template = tpl2;
+        const sims2 = kept.map((c) => scoreOne(c, template));
+        const keep2 = [];
+        for (let i = 0; i < kept.length; i += 1) {
+          if (sims2[i] >= REF_MATCH_MIN) keep2.push(i);
+        }
+        if (keep2.length) {
+          kept = keep2.map((i) => kept[i]);
+          sims = keep2.map((i) => sims2[i]);
+        }
+        rejected = cycles.length - kept.length;
+      }
+    }
+    const sorted = sims.slice().sort((x, y) => x - y);
+    const mean = sims.reduce((a, b) => a + b, 0) / sims.length;
+    const ends = kept.map((c) => times[c.endIdx]);
+    const gaps = [];
+    for (let i = 1; i < ends.length; i += 1) gaps.push(ends[i] - ends[i - 1]);
+    const full = kept.filter((c) => !c.partialStart && !c.partialEnd);
+    const durs = full.map((c) => times[c.endIdx] - times[c.startIdx]);
+    return {
+      template,
+      sims,
+      mean,
+      q25: refQuantile(sorted, 0.25),
+      min: sorted[0],
+      gapCv: refCv(gaps),
+      durCv: refCv(durs),
+      partials: kept.length - full.length,
+      fullCount: full.length,
+      cycles: kept,
+      rejected,
+    };
+  }
+
+  function refScanDeviation(scan) {
+    return Math.abs(scan.lowFrac - REF_SCAN_DEFAULTS.lowFrac)
+      + Math.abs(scan.highFrac - REF_SCAN_DEFAULTS.highFrac)
+      + Math.abs(scan.minIntervalMs - REF_SCAN_DEFAULTS.minIntervalMs) / 1000
+      + Math.abs(scan.minPhaseMs - REF_SCAN_DEFAULTS.minPhaseMs) / 1000;
+  }
+
+  function scoreRefFit(cycles, q, scan, extra = {}) {
+    const n = cycles.length;
+    if (!n || !q) return -Infinity;
+    // Шаблон из одного-двух повторов менее надёжен: поджимаем оценку к 0.5,
+    // чтобы канал с парой случайных совпадений не обошёл ровную серию.
+    const shrink = 2;
+    const adjMean = (q.mean * n + 0.5 * shrink) / (n + shrink);
+    const adjQ25 = (q.q25 * n + 0.35 * shrink) / (n + shrink);
+    let score = adjMean * 2.4 + adjQ25 * 1.8 + Math.max(-0.2, q.min) * 0.4;
+    if (q.gapCv != null) score -= Math.min(q.gapCv, 1.5) * (extra.calibrating ? 1.7 : 1.3);
+    if (q.durCv != null) score -= Math.min(q.durCv, 1.5) * 0.8;
+    score -= q.partials * 0.2;
+    score -= refScanDeviation(scan) * (extra.calibrating ? 0.5 : 1.2);
+    score += Math.min(n, 12) * 0.05;
+    if (extra.channelScore != null) score += Math.min(extra.channelScore, 10) * 0.015;
+    if (extra.channelPreferred) score += 0.1;
+    if (extra.dirPreferred) score += extra.dirPreferredBonus != null ? extra.dirPreferredBonus : 0.06;
+    return score;
+  }
+
+  // Все варианты чувствительности детектора: сначала штатный, затем сетка.
+  function listRefScans(baseScan, useGrid) {
+    const base = normalizeRefScan(baseScan);
+    const list = [base];
+    if (!useGrid) return list;
+    const seen = new Set([`${round3(base.lowFrac)}|${round3(base.highFrac)}|${base.minIntervalMs}|${base.minPhaseMs}`]);
+    for (const lowFrac of REF_SCAN_GRID.lowFrac) {
+      for (const highFrac of REF_SCAN_GRID.highFrac) {
+        if (highFrac - lowFrac < 0.12 - 1e-9) continue;
+        for (const minIntervalMs of REF_SCAN_GRID.minIntervalMs) {
+          const key = `${round3(lowFrac)}|${round3(highFrac)}|${minIntervalMs}|${base.minPhaseMs}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          list.push(normalizeRefScan({ ...base, lowFrac, highFrac, minIntervalMs }));
+        }
+      }
+    }
+    return list;
+  }
+
+  // Насколько серия повторов заслуживает доверия как настоящая, а не как
+  // подгонка порогов под шум.
+  function isCredibleRefFit(q, cycles) {
+    if (!q || !Array.isArray(cycles) || !cycles.length) return false;
+    if (q.mean < 0.6 || q.q25 < 0.46) return false;
+    const n = cycles.length;
+    if (n >= 4 && q.gapCv != null && q.gapCv > 0.65) return false;
+    if (n >= 4 && q.durCv != null && q.durCv > 0.75) return false;
+    if (q.partials > Math.max(2, Math.floor(n * 0.25))) return false;
+    return true;
+  }
+
+  // Вес голоса канала в общем голосовании: качество серии, её длина и
+  // покрытие канала. Короткие серии из 1–2 повторов почти не влияют на итог:
+  // по двум одинаковым буграм легко получить красивую корреляцию случайно.
+  function refVoteWeight(opt) {
+    if (!opt || !opt.q || !opt.cycles.length) return 0;
+    const n = opt.cycles.length;
+    const rel = (n / (n + 4)) * Math.min(1, n / 3);
+    const partialFactor = Math.max(0.4, 1 - 0.12 * (opt.q.partials || 0));
+    const fit = Math.max(0.2, opt.fit + 0.6);
+    return fit * fit * rel * partialFactor * (0.55 + 0.45 * opt.cov);
+  }
+
+  function buildRefOptions(candidates, scans) {
+    const options = [];
+    for (const cand of candidates) {
+      const restDir = detectRefDirection(cand.dense.smooth, cand.rr);
+      const canonByDir = {
+        high: canonicalizeRefSeries(cand.dense.smooth, cand.rr, 'high'),
+        low: canonicalizeRefSeries(cand.dense.smooth, cand.rr, 'low'),
+      };
+      for (const dir of ['high', 'low']) {
+        const canon = canonByDir[dir];
+        for (const scan of scans) {
+          const rawCycles = scanRefCyclesNormalized(canon, cand.dense.times, scan);
+          if (!rawCycles.length) continue;
+          const q = evaluateRefCycles(canon, cand.dense.times, rawCycles);
+          if (!q || !q.cycles.length) continue;
+          const isRest = dir === restDir;
+          const fit = scoreRefFit(q.cycles, q, scan, {
+            channelScore: cand.score,
+            dirPreferred: isRest,
+          });
+          options.push({
+            cand,
+            channel: cand.ch.key,
+            dir,
+            restDir,
+            isRest,
+            canon,
+            scan,
+            cycles: q.cycles,
+            rawCount: rawCycles.length,
+            q,
+            fit,
+            cov: cand.coverage,
+            credible: isCredibleRefFit(q, q.cycles),
+          });
+        }
+      }
+    }
+    return options;
+  }
+
+  // По каждому каналу — один голос: лучший вариант (из двух направлений и
+  // чувствительностей). Направление «покой сверху» получает небольшой бонус,
+  // чтобы при почти равном совпадении выбрать физически правильное.
+  function pickChannelVotes(options) {
+    const byChannel = new Map();
+    for (const opt of options) {
+      if (!opt.credible) continue;
+      const eff = opt.fit + (opt.isRest ? 0.08 : 0);
+      const cur = byChannel.get(opt.channel);
+      if (!cur || eff > cur.eff) byChannel.set(opt.channel, { opt, eff });
+    }
+    return Array.from(byChannel.values()).map((v) => v.opt);
+  }
+
+  function consensusRefCount(options) {
+    const votes = new Map();
+    for (const opt of pickChannelVotes(options)) {
+      const n = opt.cycles.length;
+      const w = refVoteWeight(opt);
+      let v = votes.get(n);
+      if (!v) {
+        v = { count: n, weight: 0, channels: 0, options: [] };
+        votes.set(n, v);
+      }
+      v.weight += w;
+      v.channels += 1;
+      v.options.push(opt);
+    }
+    if (!votes.size) return null;
+    const list = Array.from(votes.values()).sort((a, b) => {
+      if (Math.abs(b.weight - a.weight) > 1e-9) return b.weight - a.weight;
+      if (b.channels !== a.channels) return b.channels - a.channels;
+      return b.count - a.count;
+    });
+    return list[0];
+  }
+
+  // Автовыбор канала, направления и чувствительности для нового
+  // видео-эталона. Сначала пробуем штатную чувствительность: у большинства
+  // роликов она уже даёт правильные повторы. Каждый канал голосует за своё
+  // число повторов, побеждает число с наибольшей суммарной уверенностью.
+  // Сетку порогов подключаем только если штатный режим не нашёл ничего
+  // правдоподобного (например, очень неглубокие или быстрые повторы).
+  function chooseReferenceSegmentation(candidates) {
+    const defScan = normalizeRefScan(REF_SCAN_DEFAULTS);
+    let options = buildRefOptions(candidates, [defScan]);
+    let consensus = consensusRefCount(options);
+    const weak = !consensus || consensus.weight < 1.5;
+    if (weak) {
+      const gridOptions = buildRefOptions(candidates, listRefScans(defScan, true));
+      const gridConsensus = consensusRefCount(gridOptions);
+      if (gridConsensus && (!consensus || gridConsensus.weight > consensus.weight * 1.15 + 0.4)) {
+        options = gridOptions;
+        consensus = gridConsensus;
+      }
+    }
+    if (consensus) {
+      let pool = options.filter((o) => o.cycles.length === consensus.count && o.credible);
+      if (!pool.length) pool = options.filter((o) => o.cycles.length === consensus.count);
+      if (!pool.length) pool = consensus.options;
+      pool.sort((a, b) => {
+        const sa = a.fit + (a.isRest ? 0.05 : 0);
+        const sb = b.fit + (b.isRest ? 0.05 : 0);
+        return sb - sa;
+      });
+      const best = pool[0];
+      return { ...best, score: best.fit, consensus };
+    }
+    // Ни один канал не дал полного цикла: оставляем самый выраженный канал,
+    // шаблон достроим зеркалированием одной фазы.
+    let top = null;
+    for (const cand of candidates) {
+      if (!top || cand.score > top.score) top = cand;
+    }
+    const dir = detectRefDirection(top.dense.smooth, top.rr);
+    const canon = canonicalizeRefSeries(top.dense.smooth, top.rr, dir);
+    return {
+      cand: top,
+      channel: top.ch.key,
+      dir,
+      restDir: dir,
+      isRest: true,
+      canon,
+      scan: defScan,
+      cycles: [],
+      q: null,
+      fit: -Infinity,
+      score: -Infinity,
+      cov: top.coverage,
+      consensus: null,
+    };
+  }
+
+  function fillRefGaps(values) {
+    const out = values.slice();
+    const valid = [];
+    for (let i = 0; i < out.length; i += 1) {
+      if (Number.isFinite(out[i])) valid.push(i);
+    }
+    if (!valid.length) return out;
+    let cursor = 0;
+    for (let i = 0; i < out.length; i += 1) {
+      if (Number.isFinite(out[i])) { cursor = i; continue; }
+      while (cursor < valid.length - 1 && valid[cursor + 1] < i) cursor += 1;
+      const a = valid[Math.max(0, cursor)];
+      const b = valid[Math.min(valid.length - 1, cursor + 1)];
+      if (a === b) out[i] = Number.isFinite(out[a]) ? out[a] : null;
+      else out[i] = out[a] + ((out[b] - out[a]) * (i - a)) / (b - a);
+    }
+    return out.map((v) => (Number.isFinite(v) ? v : 0));
+  }
+
+  function buildRefCandidatesFromSamples(samples) {
+    const totalFrames = samples.length;
+    const list = [];
+    for (const ch of REF_CHANNELS) {
+      const dense = densifyRefSeries(samples, ch.key);
+      if (!dense) continue;
+      const coverage = totalFrames ? dense.validCount / totalFrames : 0;
+      if (coverage < 0.2) continue;
+      const rr = refRobustRange(dense.smooth);
+      if (!(rr.range > 1e-6) || rr.range < ch.threshold * 0.4) continue;
+      list.push({ ch, dense, rr, coverage, score: rr.range / ch.threshold });
+    }
+    return list;
+  }
+
+  function buildRefCandidatesFromSeries(series) {
+    if (!series || typeof series !== 'object') return [];
+    if (!Array.isArray(series.timesMs) || series.timesMs.length < 2) return [];
+    if (!series.channels || typeof series.channels !== 'object') return [];
+    const times = series.timesMs.map(Number);
+    if (!times.every(Number.isFinite)) return [];
+    const list = [];
+    for (const ch of REF_CHANNELS) {
+      const raw = series.channels[ch.key];
+      const arr = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.values) ? raw.values : null);
+      if (!arr || arr.length !== times.length) continue;
+      const values = arr.map((v) => (v == null || v === '' ? NaN : Number(v)));
+      const validCount = values.filter(Number.isFinite).length;
+      if (validCount < 2 || validCount / times.length < 0.2) continue;
+      const smooth = fillRefGaps(values);
+      const rr = refRobustRange(smooth);
+      if (!(rr.range > 1e-6) || rr.range < ch.threshold * 0.4) continue;
+      const coverage = raw && Number.isFinite(Number(raw.coverage))
+        ? clamp(Number(raw.coverage), 0, 1)
+        : validCount / times.length;
+      list.push({
+        ch,
+        dense: { smooth, times, validCount },
+        rr,
+        coverage,
+        score: rr.range / ch.threshold,
+      });
+    }
+    return list;
+  }
+
+  // Подбор порогов детектора под число повторов, которое указал учитель:
+  // перебираем каналы, исходное положение и чувствительность, пока на
+  // видео-эталоне не получится ровно столько повторов. Именно эти настройки
+  // затем применяются к видео ученика.
+  function calibrateRefCandidates(candidates, targetReps, opts = {}) {
+    if (!candidates || !candidates.length) return null;
+    const preferredChannel = opts.channel || null;
+    const preferredDir = opts.dir || null;
+    const base = normalizeRefScan(opts.baseScan || REF_SCAN_DEFAULTS);
+    let exactCredible = null;
+    let exactAny = null;
+    let bestFit = null;
+    let bestCredible = null;
+    const scans = listRefScans(base, true);
+    for (const cand of candidates) {
+      const restDir = detectRefDirection(cand.dense.smooth, cand.rr);
+      for (const dir of ['high', 'low']) {
+        const canon = canonicalizeRefSeries(cand.dense.smooth, cand.rr, dir);
+        const isRest = dir === restDir;
+        for (const scan of scans) {
+          const rawCycles = scanRefCyclesNormalized(canon, cand.dense.times, scan);
+          if (!rawCycles.length) continue;
+          const q = evaluateRefCycles(canon, cand.dense.times, rawCycles);
+          if (!q || !q.cycles.length) continue;
+          const fit = scoreRefFit(q.cycles, q, scan, {
+            channelScore: cand.score,
+            channelPreferred: Boolean(preferredChannel && cand.ch.key === preferredChannel),
+            dirPreferred: preferredDir ? dir === preferredDir : isRest,
+            dirPreferredBonus: 0.08,
+            calibrating: true,
+          });
+          const entry = {
+            cand,
+            channel: cand.ch.key,
+            dir,
+            isRest,
+            canon,
+            scan,
+            cycles: q.cycles,
+            q,
+            fit,
+            count: q.cycles.length,
+            credible: isCredibleRefFit(q, q.cycles),
+          };
+          if (!bestFit || fit > bestFit.fit) bestFit = entry;
+          if (entry.credible && (!bestCredible || fit > bestCredible.fit)) bestCredible = entry;
+          if (entry.count === targetReps) {
+            if (!exactAny || fit > exactAny.fit) exactAny = entry;
+            if (entry.credible && (!exactCredible || fit > exactCredible.fit)) exactCredible = entry;
+          }
+        }
+      }
+    }
+    if (!bestFit) return null;
+    return { exactCredible, exactAny, bestFit, bestCredible };
+  }
+
+  function buildRefSeriesPayload(samples, candidates) {
+    const n = samples.length;
+    if (!n) return null;
+    const idxs = [];
+    if (n <= REF_MAX_SERIES_POINTS) {
+      for (let i = 0; i < n; i += 1) idxs.push(i);
+    } else {
+      for (let k = 0; k < REF_MAX_SERIES_POINTS; k += 1) {
+        idxs.push(Math.round((k * (n - 1)) / (REF_MAX_SERIES_POINTS - 1)));
+      }
+    }
+    const timesMs = idxs.map((i) => round2(samples[i].tMs));
+    const channels = {};
+    for (const cand of candidates) {
+      channels[cand.ch.key] = {
+        values: idxs.map((i) => round3(cand.dense.smooth[i])),
+        coverage: round2(cand.coverage),
+      };
+    }
+    return { v: 1, timesMs, channels };
+  }
+
+  // Пересобрать профиль под новое число повторов от учителя, используя
+  // сохранённый компактный сигнал эталона. Возвращает null, если сигнала
+  // нет (старый профиль) — тогда сервер просто обновит число.
+  function recalibrateReferenceProfile(profile, targetReps) {
+    if (!isValidReferenceProfile(profile)) return null;
+    const target = Number(targetReps);
+    const hasTarget = targetReps !== null && targetReps !== undefined && targetReps !== ''
+      && typeof targetReps !== 'boolean';
+    if (!hasTarget || !Number.isInteger(target) || target < 0 || target > 9999) return null;
+    const aiRaw = profile.aiReps != null && Number.isFinite(Number(profile.aiReps))
+      ? Math.round(Number(profile.aiReps))
+      : Math.round(Number(profile.reps) || 0);
+    const base = { ...profile, reps: target, aiReps: aiRaw };
+    if (target <= 0) {
+      return { ...base, calibrated: { target: 0, achieved: 0, exact: true, credible: true } };
+    }
+    const candidates = buildRefCandidatesFromSeries(profile.refSeries);
+    if (!candidates.length) return null;
+    const res = calibrateRefCandidates(candidates, target, {
+      channel: profile.channel,
+      dir: profile.dir === 'low' || profile.dir === 'high' ? profile.dir : null,
+      baseScan: profile.scan || REF_SCAN_DEFAULTS,
+    });
+    if (!res) return null;
+    let chosen = res.exactCredible || res.exactAny || res.bestCredible || res.bestFit;
+    let exact = chosen.count === target;
+    // Пороги, натянутые на число учителя, могут поймать шум вместо реальных
+    // повторов. Если точное попадание вышло некрасивым, а естественная серия
+    // заметно надёжнее — сохраняем число учителя для показа, но считаем по
+    // проверенной серии (в calibrated.exact будет false).
+    if (exact && !chosen.credible && res.bestCredible && res.bestCredible.count !== target
+      && res.bestCredible.fit > chosen.fit + 0.25) {
+      chosen = res.bestCredible;
+      exact = false;
+    }
+    const canon = chosen.canon;
+    const template = chosen.q && chosen.q.template
+      ? chosen.q.template
+      : (buildRefTemplate(canon, chosen.cycles) || profile.template.map(Number));
+    const achieved = chosen.count;
+    const credible = Boolean(chosen.credible);
+    return {
+      ...base,
+      channel: chosen.channel,
+      channelLabel: chosen.cand.ch.label,
+      threshold: chosen.cand.ch.threshold,
+      range: [round2(chosen.cand.rr.lo), round2(chosen.cand.rr.hi)],
+      template: template.map(round3),
+      dir: chosen.dir,
+      scan: normalizeRefScan(chosen.scan),
+      calibrated: {
+        target, achieved, exact: exact && achieved === target, credible,
+      },
+      refSeries: profile.refSeries,
+    };
   }
 
   function buildReferenceResult(samples, opts = {}) {
@@ -832,24 +1621,13 @@
     const poseCoverage = poseFrames / totalFrames;
     const meanVis = visSum / totalFrames;
 
-    let best = null;
-    for (const ch of REF_CHANNELS) {
-      const dense = densifyRefSeries(samples, ch.key);
-      if (!dense) continue;
-      const channelCoverage = dense.validCount / totalFrames;
-      if (channelCoverage < 0.3) continue;
-      const rr = refRobustRange(dense.smooth);
-      if (!(rr.range >= ch.threshold)) continue;
-      const score = rr.range / ch.threshold;
-      if (!best || score > best.score) best = { ch, dense, rr, channelCoverage, score };
-    }
-
     const warnings = [];
     if (opts.truncated && opts.maxSeconds) {
       warnings.push(`Видео длиннее ${opts.maxSeconds} с — проверены первые ${opts.maxSeconds} с.`);
     }
 
-    if (!best) {
+    const candidates = buildRefCandidatesFromSamples(samples);
+    if (!candidates.length) {
       warnings.push('На видео-эталоне не видно повторяемого движения: снимайте человека целиком в кадре, крупнее и при хорошем свете.');
       if (poseCoverage < 0.2) warnings.unshift('Человек плохо распознаётся в видео-эталоне.');
       return {
@@ -862,39 +1640,20 @@
       };
     }
 
-    const { ch, dense, rr, channelCoverage } = best;
-    const lowT = rr.lo + rr.range * 0.32;
-    const highT = rr.lo + rr.range * 0.68;
-    const cycles = scanRefCycles(dense.smooth, dense.times, {
-      lowT, highT, minLowMs: 70, minIntervalMs: 220,
-    });
-    let template;
-    let reps = 0;
-    let repTimes = [];
-    if (cycles.length) {
-      reps = cycles.length;
-      repTimes = cycles.map((c) => round2(dense.times[c.endIdx] / 1000));
-      const mats = cycles.map((c) => resampleRefSegment(dense.smooth, c.startIdx, c.endIdx, REF_TEMPLATE_LEN, rr.lo, rr.hi));
-      template = [];
-      for (let k = 0; k < REF_TEMPLATE_LEN; k += 1) {
-        const vals = mats.map((m) => m[k]).sort((a, b) => a - b);
-        template.push(round3(refQuantile(vals, 0.5)));
-      }
-    } else {
-      // В эталоне нет полного цикла (учитель показал только одну фазу):
-      // зеркалим переход между экстремумами в полный цикл «верх → низ → верх».
-      let minIdx = 0;
-      let maxIdx = 0;
-      for (let i = 1; i < dense.smooth.length; i += 1) {
-        if (dense.smooth[i] < dense.smooth[minIdx]) minIdx = i;
-        if (dense.smooth[i] > dense.smooth[maxIdx]) maxIdx = i;
-      }
-      const halfLen = REF_TEMPLATE_LEN / 2 + 1;
-      const half = minIdx < maxIdx
-        ? resampleRefSegment(dense.smooth, minIdx, maxIdx, halfLen, rr.lo, rr.hi).reverse()
-        : resampleRefSegment(dense.smooth, maxIdx, minIdx, halfLen, rr.lo, rr.hi);
-      template = half.concat(half.slice(1, REF_TEMPLATE_LEN - halfLen + 1).reverse());
-    }
+    const chosen = chooseReferenceSegmentation(candidates);
+    const {
+      cand, dir, canon, cycles, q, scan,
+    } = chosen;
+    const ch = cand.ch;
+    const rr = cand.rr;
+    const channelCoverage = cand.coverage;
+    const reps = cycles.length;
+    const rejectedCycles = q && q.rejected ? q.rejected : 0;
+    const repTimes = cycles.map((c) => round2(cand.dense.times[c.endIdx] / 1000));
+    // Шаблон всегда в каноническом виде: исходное положение — сверху (≈1),
+    // рабочая фаза — снизу (≈0). Так одно и то же сравнение работает и для
+    // приседаний, и для подъёмов рук/корпуса.
+    const template = q && q.template ? q.template : fallbackRefTemplate(canon);
 
     let confidence = 0.2 + channelCoverage * 0.4 + poseCoverage * 0.15
       + clamp(meanVis, 0, 1) * 0.2 + (reps > 0 ? 0.05 : 0.02);
@@ -904,6 +1663,9 @@
 
     if (poseCoverage < 0.2) warnings.push('Человек плохо распознаётся в видео-эталоне.');
     if (reps === 0) warnings.push('В эталоне не видно полного повтора — ИИ будет сверять отдельные фазы движения.');
+    if (rejectedCycles > 0 && reps > 0) {
+      warnings.push(`Часть движений (${rejectedCycles}) не совпала с остальными повторами и не учтена.`);
+    }
     if (confidence < 0.5) warnings.push('Невысокая уверенность эталона — проверяйте результат ученика внимательнее.');
 
     const profile = {
@@ -914,10 +1676,16 @@
       range: [round2(rr.lo), round2(rr.hi)],
       template: template.map(round3),
       reps,
+      aiReps: reps,
       confidence,
       samples: totalFrames,
       durationMs: Math.round(durationMs),
       coverage: round2(channelCoverage),
+      dir,
+      scan: normalizeRefScan(scan),
+      // Компактный сигнал эталона: по нему сервер пересоберёт детектор под
+      // число повторов, если учитель исправит число после загрузки.
+      refSeries: buildRefSeriesPayload(samples, candidates),
     };
 
     return {
@@ -935,7 +1703,14 @@
       validFrames: Math.round(channelCoverage * totalFrames),
       reps: repTimes,
       warnings,
-      features: { channel: ch.key, channelLabel: ch.label, range: [round2(rr.lo), round2(rr.hi)], reps },
+      features: {
+        channel: ch.key,
+        channelLabel: ch.label,
+        range: [round2(rr.lo), round2(rr.hi)],
+        reps,
+        rejected: rejectedCycles,
+        consensus: chosen.consensus ? round2(chosen.consensus.weight) : null,
+      },
       profile,
     };
   }
@@ -1052,25 +1827,51 @@
       let rejected = 0;
       let candidate = 0;
       const reps = [];
+      // Старые профили (без dir/scan) хранят шаблон в исходном, не
+      // каноническом виде — для них оставляем прежний путь подсчёта.
+      const legacyProfile = profile.dir == null && profile.scan == null;
       if (dense && ampOk) {
-        const lowT = rr.lo + rr.range * 0.32;
-        const highT = rr.lo + rr.range * 0.68;
-        const cycles = scanRefCycles(dense.smooth, dense.times, {
-          lowT, highT, minLowMs: 80, minIntervalMs: 260,
-        });
-        candidate = cycles.length;
+        let cycles;
         const sims = [];
-        for (const c of cycles) {
-          const seg = resampleRefSegment(dense.smooth, c.startIdx, c.endIdx, REF_TEMPLATE_LEN, rr.lo, rr.hi);
-          const sim = pearsonRef(seg, template);
-          sims.push(sim);
-          if (sim >= 0.55) {
-            count += 1;
-            reps.push(round2(dense.times[c.endIdx] / 1000));
-          } else {
-            rejected += 1;
+        if (legacyProfile) {
+          const lowT = rr.lo + rr.range * 0.32;
+          const highT = rr.lo + rr.range * 0.68;
+          cycles = scanRefCycles(dense.smooth, dense.times, {
+            lowT, highT, minLowMs: 80, minIntervalMs: 260,
+          });
+          for (const c of cycles) {
+            const seg = resampleRefSegment(dense.smooth, c.startIdx, c.endIdx, REF_TEMPLATE_LEN, rr.lo, rr.hi);
+            const sim = pearsonRef(seg, template);
+            sims.push(sim);
+            if (sim >= REF_MATCH_MIN) {
+              count += 1;
+              reps.push(round2(dense.times[c.endIdx] / 1000));
+            } else {
+              rejected += 1;
+            }
+          }
+        } else {
+          // Новый профиль: тот же канал, исходное положение и чувствительность
+          // (scan), что ИИ подобрал по видео-эталону, в том числе с поправкой
+          // учителя на реальное число повторов.
+          const dir = profile.dir === 'low' ? 'low' : 'high';
+          const scan = normalizeRefScan(profile.scan);
+          const canon = canonicalizeRefSeries(dense.smooth, rr, dir);
+          cycles = scanRefCyclesNormalized(canon, dense.times, scan);
+          for (const c of cycles) {
+            const seg = resampleRefSegment(canon, c.startIdx, c.endIdx, REF_TEMPLATE_LEN, 0, 1);
+            const tpl = templateForRefCycle(template, c, canon);
+            const sim = pearsonRef(seg, tpl);
+            sims.push(sim);
+            if (sim >= REF_MATCH_MIN) {
+              count += 1;
+              reps.push(round2(dense.times[c.endIdx] / 1000));
+            } else {
+              rejected += 1;
+            }
           }
         }
+        candidate = cycles.length;
         if (sims.length) simMean = sims.reduce((a, b) => a + b, 0) / sims.length;
       }
 
@@ -1306,5 +2107,6 @@
     isValidReferenceProfile,
     analyzeReferenceSequence,
     analyzeWithReference,
+    recalibrateReferenceProfile,
   };
 });

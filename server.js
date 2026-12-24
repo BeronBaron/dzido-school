@@ -10,6 +10,7 @@ const {
   db, TEACHER_INVITE_CODE, hashPassword, verifyPassword,
   localDateISO, localDateTime, addDays, randomCode,
 } = require('./db');
+const RepCounter = require('./public/js/rep-counter.js');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -282,10 +283,91 @@ const REF_PROFILE_CHANNELS = new Set([
   'knee', 'elbow', 'hip', 'shoulder', 'hipHeight', 'torsoRaise', 'spread', 'armRaise', 'bounce',
 ]);
 const REF_PROFILE_TEMPLATE_LEN = 32;
+const REF_SERIES_MAX_POINTS = 360;
+const REF_SCAN_DEFAULTS = {
+  lowFrac: 0.32, highFrac: 0.68, minPhaseMs: 70, minIntervalMs: 220, endPartial: 0.6,
+};
 
 function roundTo(n, digits = 2) {
   const k = 10 ** digits;
   return Math.round(n * k) / k;
+}
+
+function clampNum(value, min, max, def) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : def;
+}
+
+// Чувствительность детектора: доли диапазона для нижнего/верхнего порогов и
+// минимальные длительности фаз. Подбирается под видео-эталон и число учителя.
+function parseRefScan(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  let lowFrac = clampNum(value.lowFrac, 0.02, 0.48, REF_SCAN_DEFAULTS.lowFrac);
+  let highFrac = clampNum(value.highFrac, 0.52, 0.98, REF_SCAN_DEFAULTS.highFrac);
+  if (!(highFrac > lowFrac + 0.04)) {
+    lowFrac = REF_SCAN_DEFAULTS.lowFrac;
+    highFrac = REF_SCAN_DEFAULTS.highFrac;
+  }
+  return {
+    lowFrac: roundTo(lowFrac, 3),
+    highFrac: roundTo(highFrac, 3),
+    minPhaseMs: Math.round(clampNum(value.minPhaseMs, 20, 500, REF_SCAN_DEFAULTS.minPhaseMs)),
+    minIntervalMs: Math.round(clampNum(value.minIntervalMs, 100, 2000, REF_SCAN_DEFAULTS.minIntervalMs)),
+    endPartial: roundTo(clampNum(value.endPartial, 0.3, 0.95, REF_SCAN_DEFAULTS.endPartial), 2),
+  };
+}
+
+// Компактный сигнал эталона (сглаженные каналы движения), по которому сервер
+// пересобирает детектор, если учитель исправил число повторов.
+function parseRefSeries(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (!Array.isArray(value.timesMs) || value.timesMs.length < 2) return null;
+  const n = value.timesMs.length;
+  if (n > REF_SERIES_MAX_POINTS) return null;
+  const times = value.timesMs.map(Number);
+  if (!times.every(Number.isFinite)) return null;
+  for (let i = 1; i < n; i += 1) {
+    if (!(times[i] > times[i - 1])) return null;
+  }
+  if (!value.channels || typeof value.channels !== 'object' || Array.isArray(value.channels)) return null;
+  const channels = {};
+  for (const key of Object.keys(value.channels)) {
+    if (!REF_PROFILE_CHANNELS.has(key)) continue;
+    const raw = value.channels[key];
+    const arr = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.values) ? raw.values : null);
+    if (!arr || arr.length !== n) continue;
+    const values = [];
+    let valid = 0;
+    let ok = true;
+    for (const v of arr) {
+      if (v === null || v === undefined || v === '') {
+        values.push(null);
+        continue;
+      }
+      const num = Number(v);
+      if (!Number.isFinite(num)) { ok = false; break; }
+      values.push(roundTo(num, 3));
+      valid += 1;
+    }
+    if (!ok || valid < 2) continue;
+    const rawCov = !Array.isArray(raw) && raw ? Number(raw.coverage) : NaN;
+    const coverage = Number.isFinite(rawCov)
+      ? roundTo(clampNum(rawCov, 0, 1, 0), 2)
+      : roundTo(valid / n, 2);
+    channels[key] = { values, coverage };
+  }
+  if (!Object.keys(channels).length) return null;
+  return { v: 1, timesMs: times.map((t) => roundTo(t, 2)), channels };
+}
+
+function parseRefCalibrated(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return {
+    target: Math.round(clampNum(value.target, 0, 9999, 0)),
+    achieved: Math.round(clampNum(value.achieved, 0, 9999, 0)),
+    exact: Boolean(value.exact),
+    credible: Boolean(value.credible),
+  };
 }
 
 function parseRefProfile(value) {
@@ -303,15 +385,26 @@ function parseRefProfile(value) {
   if (!Array.isArray(obj.range) || obj.range.length !== 2) return null;
   const range = obj.range.map(Number);
   if (!range.every(Number.isFinite) || !(range[1] > range[0])) return null;
-  const num = (v, min, max, def) => {
-    const n = Number(v);
-    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : def;
-  };
+  const num = (v, min, max, def) => clampNum(v, min, max, def);
   const reps = Math.round(num(obj.reps, 0, 9999, 0));
   // aiReps — сколько повторов насчитал ИИ в видео-эталоне; reps — итоговое
   // число, которое указал учитель (по умолчанию совпадает с aiReps).
   const aiReps = Math.round(num(obj.aiReps, 0, 9999, reps));
-  return {
+  const hasDir = obj.dir === 'high' || obj.dir === 'low';
+  if (obj.dir != null && !hasDir) return null;
+  let scan = null;
+  if (obj.scan != null) {
+    scan = parseRefScan(obj.scan);
+    if (!scan) return null;
+  }
+  // Старый профиль (без dir/scan) остаётся рабочим: новые поля просто
+  // добавляем, если они есть. refSeries — необязательный, при поломке
+  // отбрасываем его, чтобы профиль не потерялся целиком.
+  const refSeries = obj.refSeries != null ? parseRefSeries(obj.refSeries) : null;
+  const calibrated = obj.calibrated != null ? parseRefCalibrated(obj.calibrated) : null;
+  const channelLabel = cleanText(obj.channelLabel, 60);
+  const thresholdNum = Number(obj.threshold);
+  const profile = {
     v: 1,
     channel,
     range: [roundTo(range[0], 2), roundTo(range[1], 2)],
@@ -323,13 +416,39 @@ function parseRefProfile(value) {
     durationMs: Math.round(num(obj.durationMs, 0, 3600000, 0)),
     coverage: roundTo(num(obj.coverage, 0, 1, 0), 2),
   };
+  if (channelLabel) profile.channelLabel = channelLabel;
+  if (Number.isFinite(thresholdNum) && thresholdNum > 0) profile.threshold = roundTo(thresholdNum, 2);
+  if (hasDir) profile.dir = obj.dir;
+  if (scan) profile.scan = scan;
+  if (refSeries) profile.refSeries = refSeries;
+  if (calibrated) profile.calibrated = calibrated;
+  if (!RepCounter.isValidReferenceProfile(profile)) return null;
+  return profile;
+}
+
+// Безопасная пересборка профиля: ошибки алгоритма не должны ломать
+// сохранение задания — в худшем случае число учителя просто обновится.
+function tryRecalibrateRefProfile(profile, reps) {
+  if (!profile || typeof RepCounter.recalibrateReferenceProfile !== 'function') return null;
+  try {
+    const calibrated = RepCounter.recalibrateReferenceProfile(profile, reps);
+    if (!calibrated) return null;
+    return parseRefProfile(calibrated) || null;
+  } catch (err) {
+    return null;
+  }
 }
 
 // Учитель сам пишет, сколько повторов/подходов было в видео-эталоне:
-// подменяем reps в профиле, сохраняя исходное число ИИ в aiReps.
+// подменяем reps в профиле, сохраняя исходное число ИИ в aiReps. Если ИИ
+// ошибся, детектор пересобирается под число учителя (чувствительность и,
+// при необходимости, канал), чтобы ученики считались так же правильно.
 function withTeacherRefReps(value, reps) {
   const profile = parseRefProfile(value);
   if (!profile || !Number.isInteger(reps) || reps < 0 || reps > 9999) return null;
+  if (profile.reps === reps) return profile;
+  const recalibrated = tryRecalibrateRefProfile(profile, reps);
+  if (recalibrated) return { ...recalibrated, reps, aiReps: profile.aiReps };
   return { ...profile, reps };
 }
 
@@ -355,6 +474,9 @@ function getTaskExercises(task) {
     const aiEnabled = row.ai_enabled === undefined || row.ai_enabled === null ? true : Boolean(row.ai_enabled);
     const hasRefVideo = refFileExists(row.ref_video);
     const aiProfile = hasRefVideo ? parseRefProfile(row.ai_profile) : null;
+    // Компактный сигнал эталона нужен только серверу для пересборки
+    // детектора под число учителя — ученикам и в списки заданий его не шлём.
+    if (aiProfile && aiProfile.refSeries) delete aiProfile.refSeries;
     list.push({
       key: `custom:${row.id}`,
       id: row.id,
@@ -988,9 +1110,17 @@ app.post('/api/teacher/task-exercises/:id/reference-profile', requireAuth, requi
   const row = findTeacherExercise(id, req.user.id);
   if (!row) return res.status(404).json({ error: 'Упражнение не найдено' });
   if (!refFileExists(row.ref_video)) return res.status(409).json({ error: 'Сначала загрузите видео-эталон' });
-  const profile = parseRefProfile(req.body && req.body.profile);
+  let profile = parseRefProfile(req.body && req.body.profile);
   if (!profile) {
     return res.status(400).json({ error: 'ИИ не смог разобрать видео-эталон. Загрузите другое видео или отключите ИИ-подсчёт.' });
+  }
+  // Если учитель сразу указал число, отличное от числа ИИ, пересобираем
+  // детектор под него ещё до сохранения — ученики получат уже настроенный
+  // профиль, а не только другое число на экране.
+  const alreadyCalibrated = profile.calibrated && profile.calibrated.target === profile.reps;
+  if (!alreadyCalibrated && profile.reps !== profile.aiReps) {
+    const recalibrated = tryRecalibrateRefProfile(profile, profile.reps);
+    if (recalibrated) profile = { ...recalibrated, reps: profile.reps, aiReps: profile.aiReps };
   }
   db.prepare('UPDATE task_exercises SET ai_profile = ?, ai_profile_at = ? WHERE id = ?')
     .run(JSON.stringify(profile), localDateTime(), id);
